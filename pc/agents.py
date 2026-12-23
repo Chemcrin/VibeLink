@@ -7,8 +7,10 @@ import re
 import secrets
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
+from interaction import Progress, answers, question_items, reply_card
 from providers import BUILTIN, Chat
 
 
@@ -48,9 +50,7 @@ class RPC:
 
     async def start(self):
         cmd = (
-            list(self.owner.provider.command)
-            if self.kind not in ("gpt", "ds")
-            else discover()[self.kind]
+            list(self.owner.provider.command) if self.kind not in ("gpt", "ds") else discover()[self.kind]
         )
         if not cmd:
             raise ValueError(
@@ -66,7 +66,7 @@ class RPC:
             limit=12 * 1024 * 1024,
         )
         self.reader = aio.create_task(self.read())
-        info = dict(name="vibelink", title="VibeLink", version="1.1.0")
+        info = dict(name="vibelink", title="VibeLink", version="1.2.0")
         if self.kind == "gpt":
             await self.call("initialize", dict(clientInfo=info, capabilities={"experimentalApi": True}))
             self.write(dict(method="initialized", params={}))
@@ -155,13 +155,17 @@ class RPC:
                 if c.get("type") == "text":
                     o.chunk(c.get("text", ""))
             elif typ in ("tool_call", "tool_call_update"):
-                title = u.get("title") or u.get("kind")
-                if title:
-                    o.add("step", clean(title))
+                title = u.get("title") or u.get("kind") or "调用工具"
+                o.add("step", o.progress.activity(u.get("toolCallId"), clean(title), u.get("status")))
+                for loc in u.get("locations") or []:
+                    if u.get("kind") == "edit" and loc.get("path"):
+                        o.progress.files.add(loc["path"])
+                o.change()
             elif typ == "plan":
-                for e in u.get("entries", []):
-                    if e.get("status") == "in_progress":
-                        o.add("step", e["content"])
+                o.plan(u.get("entries", []), "content")
+            elif typ == "usage_update" and isinstance(u.get("used"), int):
+                o.progress.tokens = u["used"]
+                o.change()
             return
         if self.session and p.get("threadId") and p["threadId"] != self.session:
             return
@@ -184,7 +188,12 @@ class RPC:
             return
         elif name == "item/agentMessage/delta":
             o.chunk(p["delta"], p.get("itemId"))
-        elif name == "item/started":
+        elif name == "thread/tokenUsage/updated":
+            n = ((p.get("tokenUsage") or {}).get("last") or {}).get("totalTokens")
+            if isinstance(n, int):
+                o.progress.tokens = n
+                o.change()
+        elif name in ("item/started", "item/completed"):
             label = {
                 "commandExecution": "运行命令",
                 "fileChange": "修改项目文件",
@@ -195,11 +204,18 @@ class RPC:
                 "collabAgentToolCall": "协调任务",
             }.get(typ)
             if label:
-                o.add("step", label + (" · " + clean(i["tool"]) if i.get("tool") else ""))
+                if typ == "fileChange":
+                    paths = [x["path"] for x in i.get("changes", []) if x.get("path")]
+                    o.progress.files.update(paths)
+                    if paths:
+                        label += " · " + ", ".join(Path(f).name for f in paths[:3])
+                if i.get("tool"):
+                    label += " · " + clean(i["tool"])
+                status = i.get("status") if name == "item/completed" else "running"
+                o.add("step", o.progress.activity(i.get("id"), label, status or "completed"))
+                o.change()
         elif name == "turn/plan/updated":
-            for e in p.get("plan", []):
-                if e.get("status") == "inProgress":
-                    o.add("step", e["step"])
+            o.plan(p.get("plan", []), "step")
         elif name == "serverRequest/resolved":
             o.remove_request(self, p.get("requestId"))
 
@@ -252,8 +268,22 @@ class Agent:
         self.client = self.job = None
         self.log = []
         self.questions = {}
+        self.reply = None
+        self.progress = Progress()
         self.status = "就绪"
         self.part = None
+
+    def plan(self, entries, key):
+        if not entries:
+            return
+        done = sum(e.get("status") == "completed" for e in entries)
+        current = next(
+            (e.get(key) for e in entries if e.get("status") in ("inProgress", "in_progress")), None
+        )
+        line = f"计划 {done}/{len(entries)}" + (" · " + clean(current) if current else "")
+        if self.progress.plan != line:
+            self.progress.plan = line
+            self.add("step", line)
 
     def add(self, kind, text):
         if not text:
@@ -268,6 +298,7 @@ class Agent:
     def chunk(self, text, key="ds"):
         if not text:
             return
+        self.progress.characters += len(text)
         if self.log and self.part == key and self.log[-1]["type"] == "ai":
             self.log[-1]["text"] = (self.log[-1]["text"] + text)[-16000:]
             self.change()
@@ -281,6 +312,7 @@ class Agent:
             self.part = None
             self.change()
         else:
+            self.progress.characters += len(text)
             self.add("ai", text)
 
     def state(self):
@@ -289,7 +321,9 @@ class Agent:
             status="等你回复" if q else self.status,
             busy=bool(self.job),
             log=self.log,
-            question=q[0] if q else None,
+            question=q[0] if q else self.reply,
+            pending=len(self.questions) or int(bool(self.reply)),
+            progress=self.progress.snapshot() if self.log else None,
         )
 
     def request(self, rpc, msg):
@@ -298,24 +332,31 @@ class Agent:
         key = secrets.token_hex(10)
         if m == "item/tool/requestUserInput" and not rpc.vision:
             qs = p.get("questions", [])
-            if qs and not any(q.get("isSecret") for q in qs):
+            items = question_items(qs)
+            if items and all(q.get("id") for q in qs):
                 ui = dict(
                     id=key,
                     type="ask",
-                    items=[
-                        dict(title=q["question"], options=[o["label"] for o in q.get("options") or []])
-                        for q in qs
-                    ],
+                    items=items,
                 )
 
                 def decide(a):
-                    if (
-                        not isinstance(a, list)
-                        or len(a) != len(qs)
-                        or not all(isinstance(x, str) and x.strip() for x in a)
-                    ):
-                        raise ValueError("请回答所有问题")
+                    answers(items, a)
                     return {"answers": {q["id"]: {"answers": [s]} for q, s in zip(qs, a)}}
+        elif m == "item/permissions/requestApproval" and not rpc.vision:
+            perms = p.get("permissions") or {}
+            detail = json.dumps(perms, ensure_ascii=False, indent=2)
+            if perms and len(detail) <= 3000:
+                ui = dict(
+                    id=key,
+                    type="permission",
+                    title="仅限本轮 · " + (p.get("reason") or "访问权限"),
+                    detail=detail,
+                    allowLabel="本轮允许",
+                )
+
+                def decide(a):
+                    return dict(permissions=perms if a == "allow" else {}, scope="turn")
         elif (
             m in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval")
             and not rpc.vision
@@ -371,6 +412,9 @@ class Agent:
         self.change()
 
     def answer(self, key, value):
+        if self.reply and key == self.reply["id"]:
+            self.send(answers(self.reply["items"], value), None)
+            return
         if key not in self.questions:
             raise ValueError("问题已处理或过期")
         _, rpc, rid, decide = self.questions[key]
@@ -381,18 +425,20 @@ class Agent:
             "已回复" if isinstance(value, list) else "本次已允许" if value == "allow" else "本次已拒绝",
         )
 
-    def send(self, text, image, relay=False):
+    def send(self, text, image, relay=False, extra=""):
         if self.job:
             raise ValueError("这个任务还在进行中")
         if image and not self.provider.images:
             raise ValueError("此服务未开启图片输入")
         if self.kind == "ds" and image and not relay:
             raise ValueError("请先确认图片处理方式")
+        self.reply = None
+        self.progress = Progress()
         self.status = "正在连接"
-        self.add("me", ("▧  附图\n" if image else "") + text)
-        self.job = aio.create_task(self.run(text, image, relay))
+        self.add("me", ("▧  附图\n" if image else "") + ("▤  附件\n" if extra else "") + text)
+        self.job = aio.create_task(self.run(text, image, relay, extra))
 
-    async def run(self, text, image, relay):
+    async def run(self, text, image, relay, extra):
         try:
             if not self.client or self.client.closed:
                 if self.client:
@@ -426,13 +472,14 @@ class Agent:
                     await reader.close()
             self.status = "运行中"
             self.change()
-            await self.client.prompt(text, image)
+            if isinstance(self.client, Chat):
+                await self.client.prompt(text, image, extra)
+            else:
+                await self.client.prompt(text + extra, image)
             self.status = "已完成"
-            if (
-                self.log
-                and self.log[-1]["type"] == "ai"
-                and self.log[-1]["text"].strip().endswith(("？", "?"))
-            ):
+            if self.log and self.log[-1]["type"] == "ai":
+                self.reply = reply_card(self.log[-1]["text"])
+            if self.reply:
                 self.status = "可以回复"
         except aio.CancelledError:
             self.status = "已停止"
@@ -449,6 +496,7 @@ class Agent:
                 await self.client.close()
                 self.client = None
         finally:
+            self.progress.end = time.monotonic()
             self.questions.clear()
             self.job = None
             self.change()
@@ -465,6 +513,8 @@ class Agent:
             await self.client.close()
         self.client = None
         self.questions.clear()
+        self.reply = None
+        self.part = None
         if not stop:
             self.log.clear()
         self.status = "已停止" if stop else "就绪"

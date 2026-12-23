@@ -1,16 +1,21 @@
 import asyncio
 import ctypes
+import io
+import os
+import sys
 import threading
 import time
 import tkinter as tk
 import traceback
+from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from bridge import APK, DOWNLOAD, STATE, Bridge
+sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 
 import control
 import qrcode
 from agents import discover
+from bridge import APK, DOWNLOAD, STATE, Bridge
 from monitor import recent
 from PIL import Image, ImageTk
 
@@ -25,12 +30,12 @@ FONT = "Microsoft YaHei UI"
 class Panel:
     def __init__(self, win, b, loop):
         self.win, self.b, self.loop = win, b, loop
-        win.title("声桥  ·  VibeLink 1.1")
+        win.title("声桥  ·  VibeLink 1.2")
         win.configure(bg=BODY)
         win.resizable(False, False)
         self.scale = win.winfo_fpixels("1i") / 96
-        if win.winfo_screenheight() / self.scale < 765:
-            self.scale = win.winfo_screenheight() / 780
+        if win.winfo_screenheight() / self.scale < 820:
+            self.scale = win.winfo_screenheight() / 830
         win.tk.call("tk", "scaling", self.scale * 96 / 72)
         self.code = None
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -100,6 +105,17 @@ class Panel:
         self.copy.pack(side="right", padx=self.u(4))
         self.follow = self.btn(foot, "桌面任务", self.select_task)
         self.follow.pack(side="right")
+        media = tk.Frame(body, bg=BODY)
+        media.pack(fill="x", pady=(self.u(8), 0))
+        self.preview_button = self.btn(media, "实时画面", self.video)
+        self.preview_button.pack(side="left")
+        self.btn(media, "文件收件箱", lambda: os.startfile(str(b.inbox.path))).pack(
+            side="left", padx=self.u(6)
+        )
+        self.label(media, "在手机点「文件」可投屏、取帧或传原件", 9, GREY).pack(
+            side="left", padx=self.u(3)
+        )
+        self.video_window = None
         found = discover()
         info = "    ·    ".join(
             [
@@ -179,7 +195,44 @@ class Panel:
         self.activity.config(text=(txt or b.last_note)[:16])
         self.copy.config(state="disabled" if paired else "normal")
         self.follow.config(text="正在跟随" if b.feed.path else "桌面任务")
+        live = b.inbox.latest() is not None
+        self.preview_button.config(
+            text="●  画面在线" if live else "实时画面", bg=ACCENT if live else "#DFE9DC"
+        )
         self.win.after(650, self.tick)
+
+    def video(self):
+        if self.video_window and self.video_window.winfo_exists():
+            self.video_window.lift()
+            return
+        win = self.video_window = tk.Toplevel(self.win)
+        win.title("手机实时画面 · 仅本机预览")
+        win.geometry(f"{self.u(640)}x{self.u(480)}")
+        pane = tk.Label(win, bg=INK, fg=ACCENT, font=(FONT, 12))
+        pane.pack(fill="both", expand=True)
+        previous = None
+
+        def refresh():
+            nonlocal previous
+            if not win.winfo_exists():
+                return
+            raw = self.b.inbox.latest()
+            key = (id(raw), pane.winfo_width(), pane.winfo_height())
+            if key != previous:
+                previous = key
+                if raw and min(key[1:]) > 4:
+                    im = Image.open(io.BytesIO(raw))
+                    im.thumbnail(key[1:], Image.Resampling.BILINEAR)
+                    pane.image = ImageTk.PhotoImage(im)
+                    pane.config(text="", image=pane.image)
+                else:
+                    pane.config(
+                        image="", text="等待手机画面\n\n在手机点「文件」→「实时画面」\n返回或锁屏即停止"
+                    )
+                    pane.image = None
+            win.after(100, refresh)
+
+        refresh()
 
     def copy_pair(self):
         if self.b.cfg.get("digest"):
@@ -206,7 +259,7 @@ class Panel:
             anchor="w", padx=18, pady=12
         )
         self.label(
-            dlg, "只读显示最近的公开回答和工具名称。回复时请将电脑光标留在原会话。", 9, GREY
+            dlg, "回传回答、工具进度和问题。文字回复请聚焦原会话，原生授权仍在电脑处理。", 9, GREY
         ).pack(anchor="w", padx=18)
         table = tk.Listbox(
             dlg,
@@ -261,7 +314,7 @@ class Panel:
             "两台设备使用同一 Wi-Fi，关闭手机上的代理和访客网络隔离。\n\n"
             "下载也可在手机浏览器输入 http://" + self.b.ip + ":" + str(DOWNLOAD) + "/\n\n"
             "如 Windows 阻止连接，请查阅随附说明。手机安装后，在声桥内扫码配对。\n\n"
-            "电脑输入会使用剪贴板。请将光标留在目标输入框，避免选中终端命令行。",
+            "电脑输入会覆盖剪贴板。AI 直发会按回车，请保持原会话输入框聚焦。手机可关闭直发。",
         )
 
     def close(self):

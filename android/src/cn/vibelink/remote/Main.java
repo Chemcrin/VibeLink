@@ -42,6 +42,12 @@ public class Main extends Activity {
   JSONObject info = new JSONObject(), agents = new JSONObject();
   String rev = "", lastAsked = "", pcNotice = "", fault = "正在连接", desktopNote = "";
   boolean visible, online, posting, polling, quick, asking, working;
+  boolean binding;
+  Transfers files;
+  String browserKey = "", holdDirect = "", holdDraft = "";
+  TextView metrics;
+  HorizontalScrollView phrases;
+  long polled;
   int selected;
   String[] drafts = {"", "", ""};
   byte[][] images = new byte[3][];
@@ -153,6 +159,7 @@ public class Main extends Activity {
     getWindow().setStatusBarColor(INK);
     getWindow().setNavigationBarColor(BG);
     prefs = getSharedPreferences("bridge", 0);
+    files = new Transfers(this);
     try {
       if (prefs.contains("token"))
         link =
@@ -187,6 +194,7 @@ public class Main extends Activity {
 
   @Override
   protected void onDestroy() {
+    files.cancelled = true;
     net.shutdownNow();
     super.onDestroy();
   }
@@ -218,10 +226,10 @@ public class Main extends Activity {
     split.setOrientation(wide ? 0 : 1);
     body.setLayoutParams(wide ? grow(0, -1) : grow(-1, 0));
     composer.setLayoutParams(wide ? grow(0, -1) : lp(-1, -2));
-    top.setLayoutParams(lp(-1, d(height < 460 ? 46 : 68)));
+    top.setLayoutParams(lp(-1, d(height < 460 ? 46 : height < 660 ? 54 : 68)));
     if (strip != null) {
       LinearLayout.LayoutParams sw = lp(-1, -2);
-      sw.setMargins(d(14), d(height < 460 ? 3 : 14), d(14), d(4));
+      sw.setMargins(d(14), d(height < 460 ? 3 : height < 660 ? 7 : 14), d(14), d(4));
       strip.setLayoutParams(sw);
     }
     if (tabs[selected] != null)
@@ -352,15 +360,42 @@ public class Main extends Activity {
     note.setEllipsize(TextUtils.TruncateAt.END);
     row.addView(note, grow(0, -2));
     taskControl = button("", INK, SOFT, 12);
+    pad(taskControl, 9, 4);
     taskControl.setOnClickListener(v -> manage());
     row.addView(taskControl, lp(-2, d(36)));
+    gap(row, 10);
     fast = new Switch(this);
     fast.setText("松手即输入  ");
-    fast.setTextSize(13);
+    fast.setTextSize(12);
     fast.setTextColor(INK);
-    fast.setOnCheckedChangeListener((v, on) -> quick = on);
+    fast.setOnCheckedChangeListener(
+        (v, on) -> {
+          if (binding) return;
+          String key = info.optString("direct");
+          if (selected != 0) prefs.edit().putBoolean("aiQuick", on).apply();
+          else if (key.isEmpty()) quick = on;
+          else if (info.optBoolean("browser")) {
+            browserKey = "";
+            if (on)
+              confirm(
+                  "只对当前网页直发？",
+                  "确认电脑光标在 AI 对话框。声桥会粘贴文字并按回车，切换标签页后需重新开启。",
+                  "开启",
+                  () -> {
+                    if (key.equals(info.optString("direct"))) browserKey = key;
+                    render(false);
+                  });
+          } else prefs.edit().putBoolean("desktopQuick", on).apply();
+          render(false);
+        });
     row.addView(fast, lp(-2, d(40)));
     body.addView(row, lp(-1, d(48)));
+    metrics = txt("", 12, GREEN, true);
+    metrics.setSingleLine(true);
+    metrics.setEllipsize(TextUtils.TruncateAt.END);
+    metrics.setBackground(bg(0xffe1eed9, 12));
+    pad(metrics, 10, 5);
+    body.addView(metrics, lp(-1, d(29)));
     FrameLayout mid = new FrameLayout(this);
     body.addView(mid, grow(-1, 0));
     LinearLayout intro = line(1);
@@ -392,8 +427,12 @@ public class Main extends Activity {
     body.addView(ask, lp(-1, d(54)));
     LinearLayout bottom = line(1);
     composer = bottom;
-    pad(bottom, 16, 14);
+    pad(bottom, 14, 7);
     split.addView(bottom, lp(-1, -2));
+    phrases = new HorizontalScrollView(this);
+    phrases.setHorizontalScrollBarEnabled(false);
+    bottom.addView(phrases, lp(-1, d(43)));
+    shortcuts();
     LinearLayout card = line(1);
     card.setBackground(bg(WHITE, 22));
     pad(card, 12, 8);
@@ -410,6 +449,7 @@ public class Main extends Activity {
         v -> {
           if (!posting) {
             images[selected] = null;
+            files.items(TO[selected]).clear();
             showImage();
           }
         });
@@ -458,8 +498,13 @@ public class Main extends Activity {
                   })
               .show();
         });
-    controls.addView(lens, lp(d(66), d(68)));
-    gap(controls, 12);
+    controls.addView(lens, lp(d(54), d(60)));
+    gap(controls, 7);
+    TextView media = button("文件", INK, SOFT, 14);
+    pad(media, 4, 4);
+    media.setOnClickListener(v -> files.menu());
+    controls.addView(media, lp(d(54), d(60)));
+    gap(controls, 7);
     voice = line(0);
     voice.setGravity(17);
     voice.setBackground(bg(LIME, 23));
@@ -467,10 +512,11 @@ public class Main extends Activity {
     mic = new Glyph(this, "mic", INK);
     voice.addView(mic, lp(d(26), d(26)));
     gap(voice, 10);
-    holdLabel = txt("按住说话", 18, INK, true);
+    holdLabel = txt("按住说话", 16, INK, true);
+    holdLabel.setGravity(17);
     voice.addView(holdLabel);
     voice.setOnTouchListener(this::touch);
-    controls.addView(voice, grow(0, d(68)));
+    controls.addView(voice, grow(0, d(60)));
     bottom.addView(controls, lp(-1, -2));
     gap(bottom, 4);
     root.addOnLayoutChangeListener(
@@ -478,6 +524,7 @@ public class Main extends Activity {
           int h = b - t;
           if (h == ob - ot || h <= 0) return;
           boolean cramped = h < d(405) && !wide;
+          phrases.setVisibility(cramped || wide && h < d(345) ? 8 : 0);
           top.setVisibility(cramped ? View.GONE : View.VISIBLE);
           if (cramped) input.setMinLines(1);
           else input.setMinLines(2);
@@ -486,6 +533,144 @@ public class Main extends Activity {
     showImage();
     adaptive();
     render(true);
+  }
+
+  boolean automatic() {
+    if (selected != 0) return prefs.getBoolean("aiQuick", true);
+    String key = info.optString("direct");
+    if (key.isEmpty()) return quick;
+    return info.optBoolean("browser")
+        ? key.equals(browserKey)
+        : prefs.getBoolean("desktopQuick", true);
+  }
+
+  String direct() {
+    return selected == 0 && automatic() ? info.optString("direct") : "";
+  }
+
+  void showProgress(JSONObject a) {
+    JSONObject p = a.optJSONObject("progress");
+    boolean show = p != null && getResources().getConfiguration().screenHeightDp >= 360;
+    metrics.setVisibility(show ? 0 : 8);
+    if (!show) return;
+    int sec = p.optInt("elapsed");
+    if (online && a.optBoolean("busy") && info.optJSONObject("elapsed") != null)
+      sec = info.optJSONObject("elapsed").optInt(TO[selected], sec);
+    if (online && p.optBoolean("running"))
+      sec += (int) ((SystemClock.elapsedRealtime() - polled) / 1000L);
+    String duration = String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60);
+    int tools = p.optInt("tools"),
+        n = p.optInt("tokens"),
+        files = p.optInt("files"),
+        fail = p.optInt("failed");
+    String line = (a.optBoolean("busy") || p.optBoolean("running") ? "●  " : "") + duration;
+    if (tools > 0)
+      line += "  ·  工具 " + (p.has("finished") ? p.optInt("finished") + "/" : "") + tools;
+    if (files > 0) line += "  ·  " + files + " 文件";
+    if (fail > 0) line += "  ·  " + fail + " 未完成";
+    line += n > 0 ? "  ·  " + n + " Token" : "  ·  " + p.optInt("characters") + " 字";
+    metrics.setText(line);
+    final String summary = line + "\n" + p.optString("plan");
+    metrics.setOnClickListener(
+        v ->
+            new AlertDialog.Builder(this)
+                .setTitle("任务进度")
+                .setMessage(summary.trim())
+                .setPositiveButton("关闭", null)
+                .show());
+  }
+
+  static final String[] COMMON = {
+    "继续",
+    "我看不懂，你决定",
+    "报错了，你解决一下",
+    "回滚刚刚对话",
+    "先给我方案",
+    "修好后跑测试",
+    "检查有没有遗漏",
+    "只改必要的地方",
+    "用大白话解释",
+    "总结一下进度",
+    "先不要改代码",
+    "重新试一次",
+    "帮我定位原因",
+    "优化一下界面",
+    "继续完成并验证"
+  };
+
+  void shortcuts() {
+    LinearLayout row = line(0);
+    phrases.removeAllViews();
+    phrases.addView(row, new FrameLayout.LayoutParams(-2, -1));
+    ArrayList<String> all = new ArrayList<>(Arrays.asList(COMMON));
+    String custom = prefs.getString("phrases", "");
+    if (!custom.isEmpty()) all.addAll(1, Arrays.asList(custom.split("\n")));
+    for (String raw : all) {
+      String phrase = raw.trim();
+      if (phrase.isEmpty()) continue;
+      boolean rollback = phrase.equals(COMMON[3]);
+      String content = rollback ? "请仅回滚刚刚上一轮对话中由你造成的改动，保留我和其他人的修改。若无法准确区分，请先告诉我影响范围并等我确认。" : phrase;
+      TextView t = button(phrase, rollback ? 0xff8d411d : INK, rollback ? 0xffffebda : SOFT, 13);
+      pad(t, 12, 6);
+      t.setSingleLine(true);
+      t.setMaxWidth(d(240));
+      t.setEllipsize(TextUtils.TruncateAt.END);
+      t.setOnLongClickListener(
+          v -> {
+            phrase(content, false);
+            return true;
+          });
+      t.setOnClickListener(
+          v -> {
+            if (rollback) confirm("请求回滚上一轮？", content, "发送请求", () -> phrase(content, true));
+            else phrase(content, true);
+          });
+      row.addView(t, lp(-2, d(34)));
+      gap(row, 7);
+    }
+    TextView add = button("＋ 自定义", GREEN, WHITE, 13);
+    add.setOnClickListener(
+        v -> {
+          EditText editor = new EditText(this);
+          editor.setText(prefs.getString("phrases", ""));
+          editor.setMinLines(3);
+          editor.setMaxLines(7);
+          editor.setHint("每行一条，最多 10 条");
+          editor.setFilters(new InputFilter[] {new InputFilter.LengthFilter(1000)});
+          new AlertDialog.Builder(this)
+              .setTitle("常用语 · 仅保存在手机")
+              .setView(editor)
+              .setPositiveButton(
+                  "保存",
+                  (dlg, id) -> {
+                    String[] lines = editor.getText().toString().trim().split("\n");
+                    prefs
+                        .edit()
+                        .putString(
+                            "phrases",
+                            TextUtils.join("\n", Arrays.copyOf(lines, Math.min(10, lines.length))))
+                        .apply();
+                    shortcuts();
+                    phrases.scrollTo(0, 0);
+                  })
+              .setNegativeButton("取消", null)
+              .show();
+        });
+    row.addView(add, lp(-2, d(34)));
+  }
+
+  void phrase(String text, boolean sendNow) {
+    if (working || posting || asking) return;
+    boolean bare = input.length() == 0 && images[selected] == null && files.empty();
+    if (!bare && input.length() > 0) input.append(" ");
+    input.append(text);
+    input.setSelection(input.length());
+    if (bare
+        && sendNow
+        && online
+        && !state(selected).optBoolean("busy")
+        && state(selected).optJSONObject("question") == null) submit(false);
+    else toast("已填入草稿");
   }
 
   void rebuildTabs() {
@@ -571,7 +756,7 @@ public class Main extends Activity {
             + info.optString("root", "等待连接")
             + "\n语音识别   "
             + info.optString("asr", "等待连接")
-            + "\n\n输入使用电脑剪贴板，不会按回车。AI 任务独立于桌面已有对话。保持本页打开可收到问题提醒。";
+            + "\n\nAI 直发会粘贴并按回车，请先点好聊天框。普通电脑输入仅粘贴。AI 标签可关闭松手发送。长按常用语可先编辑。保持前台接收进度和问题。";
     new AlertDialog.Builder(this)
         .setTitle("电脑连接")
         .setMessage(s)
@@ -610,26 +795,47 @@ public class Main extends Activity {
     JSONObject a = state(selected);
     JSONObject q = a.optJSONObject("question");
     String st = a.optString("status", "就绪");
-    fast.setVisibility(pc ? 0 : 8);
+    String dest = info.optString("target", "");
+    boolean direct = pc && !info.optString("direct").isEmpty();
+    if (!browserKey.isEmpty() && !browserKey.equals(info.optString("direct"))) browserKey = "";
+    binding = true;
+    fast.setText(pc ? (direct ? "AI 直发  " : "松手输入  ") : "松手发送  ");
+    fast.setChecked(automatic());
+    binding = false;
     taskControl.setVisibility(pc ? 8 : 0);
     taskControl.setText(a.optBoolean("busy") ? "停止任务" : "新对话");
     boolean follow = pc && a.has("name");
-    String dest = info.optString("target", "");
     note.setText(
         !online
             ? fault
             : follow
-                ? a.optString("name") + " · " + st
-                : pc ? info.optString("asr", "本机识别") : st + "  ·  " + info.optString("root", ""));
+                ? a.optString("name") + " · " + st + " · " + dest
+                : pc
+                    ? direct
+                        ? dest + " · " + (automatic() ? "回车发送" : "只粘贴")
+                        : info.optString("asr", "本机识别")
+                    : st);
+    showProgress(a);
     if (q != null) {
       boolean permission = q.optString("type").equals("permission");
-      ask.setText(permission ? "需要授权  ·  点击查看操作  ›" : "有问题等你回答  ·  点击回复  ›");
+      JSONArray questions = q.optJSONArray("items");
+      String first =
+          questions != null && questions.length() > 0
+              ? questions.optJSONObject(0).optString("title")
+              : "有问题等你回答";
+      int pending = a.optInt("pending");
+      ask.setText(
+          (pending > 1 ? pending + " 项 · " : "")
+              + (permission ? "需要授权  ·  点击查看操作  ›" : "回复  ›  " + first));
+      ask.setEllipsize(TextUtils.TruncateAt.END);
     }
     ask.setVisibility(q == null ? 8 : 0);
     input.setHint(
         follow
-            ? "仅粘贴到 " + dest + "，请核对窗口"
-            : pc ? "说话或输入文字，点箭头粘贴" : "给 " + LABEL[selected] + " 发消息…");
+            ? (direct && automatic() ? "回车发送到 " : "仅粘贴到 ") + dest
+            : pc
+                ? direct && automatic() ? "松手或点箭头，直接发到 " + dest : "说话或输入文字，点箭头粘贴"
+                : "给 " + LABEL[selected] + " 发消息…");
     JSONArray logs = a.optJSONArray("log");
     boolean blank = logs == null || logs.length() == 0;
     if (follow && content && !blank) {
@@ -653,11 +859,16 @@ public class Main extends Activity {
     } else if (pc) {
       String s = info.optString("target", "");
       place.setText("0".equals(info.optString("hwnd")) ? s : "输入到 " + s);
-      sub.setText(pcNotice.isEmpty() ? "先点电脑上的目标输入框\n手机只粘贴，不按回车" : pcNotice);
+      sub.setText(
+          direct && automatic()
+              ? "先点电脑上的 AI 聊天框\n松手即粘贴并按回车"
+              : pcNotice.isEmpty() ? "先点电脑上的目标输入框\n当前只粘贴，不按回车" : pcNotice);
     } else {
       place.setText("交给 " + LABEL[selected]);
       sub.setText(
-          acceptsImages[selected] ? "拍下报错，或说出想改的地方\n进度与回答可在电脑「手机会话」查看" : "按住说话，或输入文字\n当前服务仅接收文字");
+          (automatic() ? "按住说话，松手直接发送" : "按住说话，核对后点箭头")
+              + "\n"
+              + (acceptsImages[selected] ? "支持图片、视频取帧和文件" : "支持文字和文本附件"));
     }
     if (content && !blank) {
       boolean end = log.getHeight() - scroll.getHeight() - scroll.getScrollY() < d(80);
@@ -699,15 +910,26 @@ public class Main extends Activity {
                 () -> {
                   polling = false;
                   if (link != current || isDestroyed()) return;
+                  if (!info.optString("hwnd").equals(res.optString("hwnd"))) pcNotice = "";
                   info = res;
                   online = true;
                   rev = res.optString("rev", "");
                   boolean update = res.has("agents");
                   if (update) {
+                    JSONObject previousAgents = agents;
                     agents = res.optJSONObject("agents");
+                    polled = SystemClock.elapsedRealtime();
                     config(res.optJSONArray("providers"));
-                    for (int i = 1; i < TO.length; i++) {
+                    for (int i = 0; i < TO.length; i++) {
+                      JSONObject old = previousAgents.optJSONObject(TO[i]);
                       JSONObject q = state(i).optJSONObject("question");
+                      if (old != null
+                          && old.optBoolean("busy")
+                          && !state(i).optBoolean("busy")
+                          && q == null) {
+                        buzz(75);
+                        toast(LABEL[i] + " · " + state(i).optString("status"));
+                      }
                       String id =
                           q != null
                               ? q.optString("id")
@@ -722,8 +944,10 @@ public class Main extends Activity {
                             && i == selected
                             && !asking
                             && !holding
+                            && !working
                             && !posting
-                            && q != null) question();
+                            && q != null
+                            && !q.optString("type").equals("reply")) question();
                       }
                     }
                   }
@@ -771,7 +995,10 @@ public class Main extends Activity {
     if (q == null || asking || posting) return;
     asking = true;
     String id = q.optString("id");
+    String dest = info.optString("hwnd"), push = direct();
+    boolean desktop = selected == 0;
     AlertDialog.Builder dialog = new AlertDialog.Builder(this);
+    ArrayList<EditText> answers = new ArrayList<>();
     if ("permission".equals(q.optString("type"))) {
       dialog
           .setTitle(LABEL[selected] + " 请求授权")
@@ -780,7 +1007,8 @@ public class Main extends Activity {
           .setNegativeButton(
               "拒绝", (a, b) -> action(object("op", "answer", "id", id, "answer", "deny"), false))
           .setPositiveButton(
-              "允许一次", (a, b) -> action(object("op", "answer", "id", id, "answer", "allow"), false));
+              q.optString("allowLabel", "允许一次"),
+              (a, b) -> action(object("op", "answer", "id", id, "answer", "allow"), false));
     } else {
       JSONArray items = q.optJSONArray("items");
       if (items == null || items.length() == 0) {
@@ -789,7 +1017,14 @@ public class Main extends Activity {
       }
       LinearLayout fields = line(1);
       pad(fields, 22, 10);
-      ArrayList<EditText> answers = new ArrayList<>();
+      if (desktop)
+        fields.addView(
+            txt(
+                (push.isEmpty() ? "粘贴到当前输入框，请在电脑提交" : "发送文字并按回车 · " + info.optString("target"))
+                    + "\n请聚焦原会话。此操作不能代替原程序授权。",
+                13,
+                GREY,
+                false));
       for (int i = 0; i < items.length(); i++) {
         JSONObject item = items.optJSONObject(i);
         gap(fields, 8);
@@ -799,16 +1034,38 @@ public class Main extends Activity {
         answers.add(edit);
         edit.setHint("输入回答或点选下方选项");
         edit.setTextSize(15);
-        if (items.length() == 1 && input.length() > 0) edit.setText(input.getText());
+        edit.setFilters(new InputFilter[] {new InputFilter.LengthFilter(4000)});
         fields.addView(edit, lp(-1, -2));
         JSONArray options = item.optJSONArray("options");
+        JSONArray hints = item.optJSONArray("hints");
+        ArrayList<TextView> choices = new ArrayList<>();
         for (int j = 0; options != null && j < options.length(); j++) {
           String s = options.optString(j);
-          TextView t = button(s, INK, SOFT, 14);
-          t.setOnClickListener(v -> edit.setText(s));
+          String hint = hints == null ? "" : hints.optString(j);
+          TextView t = button(s + (hint.isEmpty() ? "" : "\n" + hint), INK, SOFT, 14);
+          choices.add(t);
+          t.setOnClickListener(
+              v -> {
+                edit.setText(s);
+                edit.setSelection(edit.length());
+              });
           gap(fields, 5);
           fields.addView(t, lp(-1, -2));
         }
+        edit.addTextChangedListener(
+            new TextWatcher() {
+              public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+
+              public void onTextChanged(CharSequence s, int a, int b, int c) {}
+
+              public void afterTextChanged(Editable text) {
+                for (int j = 0; j < choices.size(); j++)
+                  choices
+                      .get(j)
+                      .setBackground(
+                          bg(options.optString(j).equals(text.toString()) ? LIME : SOFT, 18));
+              }
+            });
       }
       ScrollView sc = new ScrollView(this);
       sc.addView(fields);
@@ -816,23 +1073,38 @@ public class Main extends Activity {
           .setTitle(LABEL[selected] + " 在等你回答")
           .setView(sc)
           .setNegativeButton("稍后", null)
-          .setPositiveButton(
-              "提交回答",
-              (a, b) -> {
-                JSONArray ar = new JSONArray();
-                for (EditText e : answers) {
-                  if (e.length() == 0) {
-                    toast("请补全回答");
-                    return;
-                  }
-                  ar.put(e.getText().toString());
-                }
-                action(object("op", "answer", "id", id, "answer", ar), false);
-              });
+          .setPositiveButton(desktop ? (push.isEmpty() ? "粘贴回答" : "发送回答") : "提交回答", null);
     }
     AlertDialog dlg = dialog.create();
     dlg.setOnDismissListener(a -> asking = false);
     dlg.show();
+    if (!answers.isEmpty())
+      dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+          .setOnClickListener(
+              v -> {
+                JSONArray ar = new JSONArray();
+                for (EditText e : answers) {
+                  if (e.getText().toString().trim().isEmpty()) {
+                    e.requestFocus();
+                    e.setError("请补全回答");
+                    return;
+                  }
+                  ar.put(e.getText().toString());
+                }
+                if (!online || posting) {
+                  toast("请等待电脑重连");
+                  return;
+                }
+                if (desktop && (!dest.equals(info.optString("hwnd")) || !push.equals(direct()))) {
+                  toast("窗口已切换，请重新打开问题卡");
+                  dlg.dismiss();
+                  return;
+                }
+                action(
+                    object("op", "answer", "id", id, "answer", ar, "hwnd", dest, "direct", push),
+                    false);
+                dlg.dismiss();
+              });
   }
 
   void submit(boolean confirmed) {
@@ -841,7 +1113,10 @@ public class Main extends Activity {
       return;
     }
     if (posting || holding || working) return;
-    if (state(selected).optJSONObject("question") != null) {
+    JSONObject pending = state(selected).optJSONObject("question");
+    if (pending != null
+        && !"reply".equals(pending.optString("type"))
+        && !"desktop".equals(pending.optString("type"))) {
       question();
       return;
     }
@@ -851,7 +1126,7 @@ public class Main extends Activity {
     }
     String text = input.getText().toString().trim();
     byte[] pic = images[selected];
-    if (pic == null && text.isEmpty()) {
+    if (pic == null && text.isEmpty() && files.empty()) {
       toast("先说话、打字或拍照");
       return;
     }
@@ -867,7 +1142,10 @@ public class Main extends Activity {
           () -> submit(true));
       return;
     }
-    if (selected == 0 && state(0).has("name") && !confirmed) {
+    if (selected == 0
+        && state(0).has("name")
+        && !confirmed
+        && (direct().isEmpty() || pic != null)) {
       String what = pic == null ? "文字" : text.isEmpty() ? "图片" : "图片（保留文字草稿）";
       confirm(
           "粘贴到 " + info.optString("target") + "？",
@@ -888,6 +1166,10 @@ public class Main extends Activity {
             selected == 0 && pic != null ? "" : text,
             "hwnd",
             info.optString("hwnd"),
+            "direct",
+            pic == null ? direct() : "",
+            "files",
+            files.ids(TO[selected]),
             "relay",
             confirmed);
     if (pic != null)
@@ -934,6 +1216,7 @@ public class Main extends Activity {
                           .hideSoftInputFromWindow(input.getWindowToken(), 0);
                     }
                     images[tab] = null;
+                    files.items(TO[tab]).clear();
                     showImage();
                     if (tab == 0) pcNotice = result.optString("note");
                   }
@@ -969,18 +1252,20 @@ public class Main extends Activity {
         working = true;
         cancelled = false;
         holdTarget = info.optString("hwnd");
+        holdDirect = direct();
+        holdDraft = input.getText().toString();
         holdTab = selected;
         buzz(28);
         mic.type = "wave";
         voice.setBackground(bg(0xff94e042, 23));
-        holdLabel.setText("松开转写 · 上滑取消");
+        holdLabel.setText(voiceTip());
         net.execute(this::record);
         return true;
       case MotionEvent.ACTION_MOVE:
         if (holding) {
           cancelled = ev.getY() < -d(38);
           voice.setBackground(bg(cancelled ? WARM : 0xff94e042, 23));
-          holdLabel.setText(cancelled ? "松开取消" : "松开转写 · 上滑取消");
+          holdLabel.setText(cancelled ? "松开取消" : voiceTip());
         }
         return true;
       case MotionEvent.ACTION_CANCEL:
@@ -993,6 +1278,12 @@ public class Main extends Activity {
         return true;
     }
     return true;
+  }
+
+  String voiceTip() {
+    if (automatic() && input.length() == 0 && files.empty() && images[selected] == null)
+      return (selected == 0 && direct().isEmpty() ? "松开输入" : "松开发送") + "\n上滑取消";
+    return "松开转写\n上滑取消";
   }
 
   void record() {
@@ -1087,12 +1378,16 @@ public class Main extends Activity {
     if (text != null && !text.isEmpty()) {
       boolean automatic =
           visible
-              && selected == 0
-              && holdTab == 0
-              && quick
+              && selected == holdTab
+              && automatic()
+              && holdDraft.isEmpty()
               && input.length() == 0
-              && images[0] == null
-              && holdTarget.equals(info.optString("hwnd"));
+              && images[selected] == null
+              && files.empty()
+              && !asking
+              && !state(selected).optBoolean("busy")
+              && (selected != 0
+                  || (holdTarget.equals(info.optString("hwnd")) && holdDirect.equals(direct())));
       if (input.length() > 0) input.append(" ");
       input.append(text);
       input.setSelection(input.length());
@@ -1102,15 +1397,20 @@ public class Main extends Activity {
 
   void showImage() {
     byte[] bytes = images[selected];
-    attachment.setVisibility(bytes == null ? 8 : 0);
+    attachment.setVisibility(bytes == null && files.empty() ? 8 : 0);
+    thumbnail.setVisibility(bytes == null ? 8 : 0);
+    thumbTitle.setMaxLines(2);
+    thumbTitle.setEllipsize(TextUtils.TruncateAt.END);
     if (bytes == null) {
       thumbnail.setImageDrawable(null);
+      thumbTitle.setText(files.attached());
       return;
     }
     BitmapFactory.Options opts = new BitmapFactory.Options();
     opts.inSampleSize = 4;
     thumbnail.setImageBitmap(BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts));
-    thumbTitle.setText(selected == 0 ? "点图预览 · 粘贴图片" : "点图预览 · 待发送");
+    thumbTitle.setText(
+        selected == 0 ? "点图预览 · 粘贴图片" : files.empty() ? "点图预览 · 待发送" : "附图 + " + files.attached());
   }
 
   void preview() {
@@ -1124,6 +1424,10 @@ public class Main extends Activity {
 
   void camera(int request) {
     if (!getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+      if (request == Transfers.LIVE) {
+        toast("没有可用的摄像头");
+        return;
+      }
       pick(request == SCAN ? READ : PICK);
       return;
     }
@@ -1132,7 +1436,10 @@ public class Main extends Activity {
       requestPermissions(new String[] {Manifest.permission.CAMERA}, request);
     else
       startActivityForResult(
-          new Intent(this, Lens.class).putExtra("scan", request == SCAN), request);
+          new Intent(this, Lens.class)
+              .putExtra("scan", request == SCAN)
+              .putExtra("live", request == Transfers.LIVE),
+          request);
   }
 
   void pick(int request) {
@@ -1154,6 +1461,7 @@ public class Main extends Activity {
       return;
     }
     if (request == VOICE) toast("已允许，请重新按住说话");
+    else if (request == Transfers.RECORD) files.record();
     else camera(request);
   }
 
@@ -1189,17 +1497,22 @@ public class Main extends Activity {
   protected void onActivityResult(int request, int result, Intent intent) {
     super.onActivityResult(request, result, intent);
     if (result != RESULT_OK) return;
+    if (request >= Transfers.FILES && request <= Transfers.ATTACH && request != Transfers.LIVE) {
+      files.result(request, intent);
+      return;
+    }
     if (request == SCAN) {
       if (intent != null) pair(intent.getStringExtra("code"));
       return;
     }
     final String imageTab = TO[selected];
+    final boolean shot = request == SHOT || request == Transfers.LIVE;
     net.execute(
         () -> {
           try {
             byte[] raw;
             try (InputStream in =
-                request == SHOT
+                shot
                     ? openFileInput("capture.jpg")
                     : getContentResolver().openInputStream(intent.getData())) {
               ByteArrayOutputStream resultBytes = new ByteArrayOutputStream();
@@ -1211,7 +1524,7 @@ public class Main extends Activity {
               }
               raw = resultBytes.toByteArray();
             } finally {
-              if (request == SHOT) deleteFile("capture.jpg");
+              if (shot) deleteFile("capture.jpg");
             }
             if (request == READ) {
               Bitmap b = Lens.limited(raw);
@@ -1231,7 +1544,7 @@ public class Main extends Activity {
                 rotation = o == 6 ? 90 : o == 8 ? 270 : o == 3 ? 180 : 0;
               } catch (Exception ignored) {
               }
-            byte[] jpeg = request == SHOT ? raw : Lens.compress(raw, rotation);
+            byte[] jpeg = shot ? raw : Lens.compress(raw, rotation);
             main.post(
                 () -> {
                   int index = Arrays.asList(TO).indexOf(imageTab);

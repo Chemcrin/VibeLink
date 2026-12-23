@@ -20,6 +20,10 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
   private TextureView texture;
   private TextView caption;
   private boolean scan, shooting;
+  private boolean live;
+  private volatile Link stream;
+  private final Handler timer = new Handler(Looper.getMainLooper());
+  private final Runnable tick = () -> broadcast(false);
   private volatile boolean done, decoding;
   private long lastFrame;
   private int angle;
@@ -48,6 +52,7 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     getWindow().setStatusBarColor(Color.BLACK);
     scan = getIntent().getBooleanExtra("scan", false);
+    live = getIntent().getBooleanExtra("live", false);
     FrameLayout root = new FrameLayout(this);
     root.setBackgroundColor(Color.BLACK);
     texture = new TextureView(this);
@@ -78,16 +83,20 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
           }
         };
     root.addView(overlay, box(-1, -1, 17));
-    caption = title(scan ? "扫描电脑右侧的配对码" : "拍下想让 AI 看的画面", 17, Color.WHITE);
+    caption = title(scan ? "扫描电脑右侧的配对码" : live ? "正在连接电脑预览…" : "拍下想让 AI 看的画面", 17, Color.WHITE);
     caption.setBackgroundColor(0x99000000);
     root.addView(caption, box(-1, dp(72), 49));
     LinearLayout bar = new LinearLayout(this);
     bar.setBackgroundColor(0xBB000000);
     bar.setGravity(17);
-    TextView exit = title("取消", 16, Color.WHITE);
+    TextView exit = title(live ? "停止" : "取消", 16, Color.WHITE);
     exit.setOnClickListener(v -> finish());
     bar.addView(exit, new LinearLayout.LayoutParams(0, -1, 1));
-    if (scan) {
+    if (live) {
+      TextView capture = title("截帧提问", 17, Main.LIME);
+      capture.setOnClickListener(v -> broadcast(true));
+      bar.addView(capture, new LinearLayout.LayoutParams(0, -1, 2));
+    } else if (scan) {
       TextView tip = title("识别后自动配对", 14, Main.LIME);
       bar.addView(tip, new LinearLayout.LayoutParams(0, -1, 2));
     } else {
@@ -122,6 +131,61 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
       if (cam != null && !shooting) cam.autoFocus(null);
     } catch (Exception ignored) {
     }
+  }
+
+  void broadcast(boolean capture) {
+    Link current = stream;
+    if (current == null || done || isFinishing()) return;
+    if (cam == null || !texture.isAvailable()) {
+      if (!capture) timer.postDelayed(tick, 300);
+      return;
+    }
+    int w = Math.max(1, texture.getWidth()), h = Math.max(1, texture.getHeight());
+    float scale = Math.min(1f, (capture ? 1200f : 640f) / Math.max(w, h));
+    Bitmap frame =
+        texture.getBitmap(Math.max(1, (int) (w * scale)), Math.max(1, (int) (h * scale)));
+    if (frame == null) {
+      if (!capture) timer.postDelayed(tick, 300);
+      return;
+    }
+    if (capture) {
+      done = true;
+      timer.removeCallbacks(tick);
+    }
+    worker.execute(
+        () -> {
+          String message = "●  已投到电脑   ·   无声音";
+          try {
+            if (current != stream) return;
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            frame.compress(Bitmap.CompressFormat.JPEG, capture ? 90 : 68, buf);
+            if (capture) {
+              try (FileOutputStream out = openFileOutput("capture.jpg", MODE_PRIVATE)) {
+                buf.writeTo(out);
+              }
+              runOnUiThread(
+                  () -> {
+                    setResult(RESULT_OK);
+                    finish();
+                  });
+              return;
+            }
+            current.send("frame", buf.toByteArray());
+          } catch (Exception e) {
+            message = capture ? "截图失败，请重试" : "连接中断 · 正在重试";
+            if (capture) done = false;
+          } finally {
+            frame.recycle();
+          }
+          String text = message;
+          runOnUiThread(
+              () -> {
+                if (stream != current || done) return;
+                caption.setText(text);
+                timer.removeCallbacks(tick);
+                timer.postDelayed(tick, 170);
+              });
+        });
   }
 
   Camera.Size size(List<Camera.Size> sizes, int limit, double ratio) {
@@ -315,10 +379,31 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
   protected void onResume() {
     super.onResume();
     open();
+    if (live) {
+      try {
+        android.content.SharedPreferences p = getSharedPreferences("bridge", 0);
+        stream =
+            new Link(p.getString("host", ""), p.getString("pin", ""), p.getString("token", ""));
+        timer.post(tick);
+      } catch (Exception e) {
+        caption.setText("请重新配对");
+      }
+    }
   }
 
   @Override
   protected void onPause() {
+    timer.removeCallbacks(tick);
+    Link current = stream;
+    stream = null;
+    if (current != null)
+      worker.execute(
+          () -> {
+            try {
+              current.send("frame", new byte[0]);
+            } catch (Exception ignored) {
+            }
+          });
     release();
     super.onPause();
   }

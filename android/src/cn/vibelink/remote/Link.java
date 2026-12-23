@@ -74,6 +74,14 @@ final class Link {
   }
 
   JSONObject send(String route, byte[] data) throws Exception {
+    return stream(route, new ByteArrayInputStream(data), data.length, null);
+  }
+
+  interface Meter {
+    void update(long position) throws IOException;
+  }
+
+  JSONObject stream(String route, InputStream data, long length, Meter meter) throws Exception {
     HttpsURLConnection c =
         (HttpsURLConnection)
             new URL("https://" + host + ":17662/" + route).openConnection(Proxy.NO_PROXY);
@@ -88,18 +96,29 @@ final class Link {
         });
     c.setInstanceFollowRedirects(false);
     c.setConnectTimeout(3500);
-    c.setReadTimeout(route.startsWith("state") ? 4500 : 35000);
+    c.setReadTimeout(route.startsWith("state") || route.equals("frame") ? 4500 : 35000);
     c.setUseCaches(false);
     c.setRequestMethod("POST");
     c.setDoOutput(true);
     c.setRequestProperty(
         "Content-Type",
-        route.startsWith("voice") ? "application/octet-stream" : "application/json");
+        route.startsWith("voice") || route.startsWith("upload") || route.startsWith("frame")
+            ? "application/octet-stream"
+            : "application/json");
     if (!token.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + token);
-    c.setFixedLengthStreamingMode(data.length);
+    c.setFixedLengthStreamingMode(length);
     try {
       try (OutputStream os = c.getOutputStream()) {
-        os.write(data);
+        byte[] chunk = new byte[(int) Math.min(65536, length)];
+        long position = 0;
+        while (position < length) {
+          int count = data.read(chunk, 0, (int) Math.min(length - position, chunk.length));
+          if (count < 0) throw new IOException("文件大小已经变化，请重新选择");
+          if (meter != null) meter.update(position);
+          os.write(chunk, 0, count);
+          position += count;
+        }
+        if (meter != null) meter.update(position);
       }
       int status = c.getResponseCode();
       if (status == 401) throw new IOException("配对已撤销，请重新扫码");

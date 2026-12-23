@@ -154,7 +154,7 @@ class Chat:
     async def start(self):
         self.session = secrets.token_hex(8)
 
-    async def prompt(self, text, image):
+    async def prompt(self, text, image, extra=""):
         p = self.provider
         if image and not p.images:
             raise ValueError("此服务未开启图片输入")
@@ -164,10 +164,10 @@ class Chat:
             if not key:
                 raise ValueError(f"请在电脑设置 {p.key_env} 并重新启动声桥")
             headers["Authorization"] = "Bearer " + key
-        content = text
+        content = text + extra
         if image:
             content = [
-                {"type": "text", "text": text},
+                {"type": "text", "text": text + extra},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + image}},
             ]
         payload = {
@@ -179,6 +179,10 @@ class Chat:
         answer = []
 
         def consume(event):
+            usage = (event.get("usage") or {}).get("total_tokens")
+            if isinstance(usage, int):
+                self.owner.progress.tokens = usage
+                self.owner.change()
             if "error" in event:
                 raise ValueError("AI 服务返回错误，请检查模型、额度与权限")
             for choice in event.get("choices", [])[:1]:

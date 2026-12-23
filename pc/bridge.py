@@ -1,5 +1,6 @@
 import asyncio as aio
 import base64
+import ctypes
 import hashlib
 import io
 import ipaddress
@@ -29,8 +30,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
+from interaction import answers
 from monitor import Feed
 from PIL import Image, ImageOps
+from transfers import Inbox, frame_jpeg
 
 API, DOWNLOAD = 17662, 17661
 APK = HERE.parent / "VibeLink.apk"
@@ -52,8 +55,7 @@ def address():
                 continue
             addr = ipaddress.ip_address(a.address)
             if not any(
-                addr in ipaddress.ip_network(n)
-                for n in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")
+                addr in ipaddress.ip_network(n) for n in ("192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12")
             ):
                 continue
             network = ipaddress.ip_interface(a.address + "/" + a.netmask).network
@@ -154,11 +156,69 @@ def target():
         return 0, "等待输入框"
 
 
-def paste(text, image, expected):
+AI_APPS = {
+    "chatgpt",
+    "codex",
+    "deepseek",
+    "claude",
+    "doubao",
+    "yuanbao",
+    "workbuddy-app",
+    "qwen",
+    "kimi",
+    "gemini",
+    "cherry studio",
+}
+BROWSERS = {"chrome", "msedge", "firefox", "brave"}
+
+
+def ai_window(h, app):
+    """Bind direct submission to one foreground window and focused child, never a shell."""
+    app = app.casefold()
+    if not h or app not in AI_APPS | BROWSERS:
+        return ""
+
+    class GuiInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", ctypes.c_uint32),
+            ("flags", ctypes.c_uint32),
+            ("active", ctypes.c_void_p),
+            ("focus", ctypes.c_void_p),
+            ("rest", ctypes.c_void_p * 4),
+            ("rect", ctypes.c_long * 4),
+        ]
+
+    try:
+        tid, pid = win32process.GetWindowThreadProcessId(h)
+        gui = GuiInfo()
+        gui.size = ctypes.sizeof(gui)
+        if (
+            not ctypes.windll.user32.GetGUIThreadInfo(tid, ctypes.byref(gui))
+            or not gui.focus
+            or gui.active != h
+        ):
+            return ""
+        title = win32gui.GetWindowText(h)
+        if app in BROWSERS and not re.search(
+            r"(?i)\b(chatgpt|claude|gemini|deepseek|kimi|qwen|copilot)\b|豆包|通义千问|腾讯元宝", title
+        ):
+            return ""
+        return hashlib.sha256(repr((h, pid, gui.focus, app, title)).encode()).hexdigest()[:32]
+    except Exception:
+        return ""
+
+
+def paste(text, image, expected, submit=""):
     h, title = target()
     if not h or (expected and expected != str(h)):
         raise ValueError("电脑焦点变化，请点好输入框再试")
-    if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in [16, 17, 18, 91, 92]):
+
+    def modifiers():
+        return any(win32api.GetAsyncKeyState(k) & 0x8000 for k in [16, 17, 18, 91, 92, 13])
+
+    if submit and (image or ai_window(h, title) != submit):
+        raise ValueError("AI 窗口已切换，未发送。请重新选定输入框")
+    if modifiers():
         raise ValueError("请松开电脑组合键再试")
     if image:
         with Image.open(io.BytesIO(base64.b64decode(image))) as pic:
@@ -176,12 +236,24 @@ def paste(text, image, expected):
             win32clipboard.SetClipboardData(fmt, data)
         finally:
             win32clipboard.CloseClipboard()
+        seq = ctypes.windll.user32.GetClipboardSequenceNumber()
     except Exception:
         raise ValueError("电脑剪贴板忙，请重试")
-    if win32gui.GetForegroundWindow() != h:
+    if win32gui.GetForegroundWindow() != h or (submit and ai_window(h, title) != submit):
         raise ValueError("焦点已变化，内容留在电脑剪贴板")
     for key, up in [(17, 0), (86, 0), (86, 2), (17, 2)]:
         win32api.keybd_event(key, 0, up, 0)
+    if submit:
+        time.sleep(0.18)
+        if (
+            modifiers()
+            or win32gui.GetForegroundWindow() != h
+            or ai_window(h, title) != submit
+            or ctypes.windll.user32.GetClipboardSequenceNumber() != seq
+        ):
+            raise ValueError("可能已粘贴，焦点或剪贴板变化，未按回车。请在电脑核对")
+        win32api.keybd_event(13, 0, 0, 0)
+        win32api.keybd_event(13, 0, 2, 0)
     return title
 
 
@@ -218,6 +290,7 @@ class Bridge:
         self.providers = providers.parse(providers.load(self.providers_path))
         self.agents = {k: Agent(k, self.root, self.change, p) for k, p in self.providers.items()}
         self.feed = Feed(self.change)
+        self.inbox = Inbox(folder)
         self.runners = []
         self.resetting = False
         self.rotate()
@@ -272,6 +345,10 @@ class Bridge:
             root=self.root().name or "工作目录",
             target=title,
             hwnd=str(h),
+            direct=ai_window(h, title),
+            browser=title.casefold() in BROWSERS,
+            version="1.2.0",
+            elapsed={k: a.progress.snapshot()["elapsed"] for k, a in self.agents.items() if a.job},
             rev=v,
             asr=self.speech.status,
         )
@@ -328,6 +405,16 @@ class Bridge:
                 return web.json_response(self.info(r.query.get("rev", "")))
             if self.resetting:
                 raise ValueError("电脑正在切换项目，请稍后再试")
+            if route == "upload":
+                result = await self.inbox.receive(r, self.protect)
+                self.last_note = "收到文件 · " + result["name"]
+                return web.json_response(result)
+            if route == "frame":
+                raw = await r.read()
+                jpeg = await aio.to_thread(frame_jpeg, raw) if raw else None
+                self.protect(r)
+                self.inbox.frame = (time.monotonic(), jpeg) if jpeg else None
+                return web.json_response(dict(ok=True))
             if route == "voice":
                 pcm = await r.read()
                 rate = int(r.query.get("rate", "16000"))
@@ -370,21 +457,52 @@ class Bridge:
             raise ValueError("文字不能超过 12000 字")
         if mode == "send":
             img = normalize(d.get("image"))
-            if not (img or text):
+            refs = d.get("files", [])
+            if not (img or text or refs):
                 raise ValueError("请先说话、打字或拍照")
             if kind == "pc":
+                if refs:
+                    raise ValueError("文件已传至电脑收件箱")
                 if img and text:
                     raise ValueError("电脑粘贴请分开发送图片与文字")
                 if not d.get("hwnd"):
                     raise ValueError("未获取电脑焦点")
-                dest = paste(text, img, d["hwnd"])
-                self.last_note = "已请求粘贴到 " + dest
+                direct = d.get("direct", "")
+                if not isinstance(direct, str):
+                    raise ValueError("发送目标无效")
+                if direct:
+                    dest = await aio.to_thread(paste, text, img, d["hwnd"], direct)
+                else:
+                    dest = paste(text, img, d["hwnd"])
+                self.last_note = ("已粘贴并按回车 · " if direct else "已请求粘贴到 ") + dest
                 return dict(note=self.last_note)
             if kind not in self.agents:
                 raise ValueError("请选择目标")
-            self.agents[kind].send(text or "请分析图片内容。", img, d.get("relay") is True)
+            extra = self.inbox.attach(refs, self.providers[kind].kind) if refs else ""
+            self.agents[kind].send(
+                text or ("请分析附件。" if refs else "请分析图片内容。"),
+                img,
+                d.get("relay") is True,
+                extra,
+            )
             self.last_note = "任务已发给 " + self.providers[kind].label
             return dict(note="任务已提交")
+        if mode == "answer" and kind == "pc":
+            feed = self.feed
+            q = (feed.data or {}).get("question")
+            if not q or q["id"] != d.get("id") or q["id"] in feed.replied or not feed.path:
+                raise ValueError("问题已更新，请等手机刷新")
+            if feed.path.stat().st_mtime_ns != feed.stamp:
+                raise ValueError("会话有新内容，刷新后再答")
+            reply = answers(q["items"], d.get("answer"))
+            if not d.get("hwnd"):
+                raise ValueError("请选中原会话的输入框")
+            direct = d.get("direct", "")
+            dest = paste(reply, None, d["hwnd"], direct)
+            feed.replied.add(q["id"])
+            feed.data.update(question=None, status="已转交电脑", pending=0)
+            self.change()
+            return dict(note=("已粘贴并按回车 · " if direct else "已粘贴，请在电脑提交 · ") + dest)
         agent = self.agents[kind]
         if mode == "answer":
             agent.answer(d["id"], d["answer"])
@@ -419,6 +537,7 @@ class Bridge:
                     self.rotate()
                 self.save()
                 self.feed.select(None)
+                self.inbox.clear()
                 await aio.gather(*(a.reset() for a in self.agents.values()))
                 self.cache.clear()
                 self.change()
@@ -431,8 +550,8 @@ class Bridge:
         download = web.Application()
         for p in ("/", "/VibeLink.apk"):
             download.router.add_get(p, self.apk)
-        for app, port, ctx in ((app, API, self.ctx), (download, DOWNLOAD, None)):
-            runner = web.AppRunner(app, access_log=None, shutdown_timeout=3)
+        for service, port, ctx in ((app, API, self.ctx), (download, DOWNLOAD, None)):
+            runner = web.AppRunner(service, access_log=None, shutdown_timeout=3)
             self.runners.append(runner)
             await runner.setup()
             for addr in (self.ip, "127.0.0.1"):

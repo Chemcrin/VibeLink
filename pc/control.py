@@ -35,9 +35,7 @@ def show_tasks(panel):
     body.tag_configure("error", foreground="#aa341a")
     body.config(state="disabled")
     body.pack(fill="both", expand=True, padx=15)
-    panel.label(w, "会话由声桥管理。授权或回答结构化问题时，请使用已配对的手机。", 9, MUTED).pack(
-        pady=10
-    )
+    panel.label(w, "手机可以选择答案或授权。点击手机进度栏查看详细统计。", 9, MUTED).pack(pady=10)
     revision = None
 
     def refresh():
@@ -54,14 +52,13 @@ def show_tasks(panel):
             service.current(0)
         agent = list(pool.values())[service.current()]
         stamp = (agent.kind, panel.b.revision)
+        state = agent.state()
+        session = getattr(agent.client, "session", None)
+        desc = "会话尾号 " + str(session)[-8:] if session else "发送第一条消息后建立会话"
+        progress = state.get("progress")
+        stats = [f"{progress['elapsed']} 秒", f"{progress['tools']} 次工具调用"] if progress else []
+        summary.config(text="  ·  ".join([agent.provider.label, state["status"], desc, *stats]))
         if stamp != revision:
-            state = agent.state()
-            session = getattr(agent.client, "session", None)
-            desc = "会话尾号 " + str(session)[-8:] if session else "发送第一条消息后建立会话"
-            mode = {"codex": "Codex 后台会话", "acp": "ACP 后台会话", "chat": "聊天接口"}[
-                agent.provider.kind
-            ]
-            summary.config(text="  ·  ".join([mode, state["status"], desc]))
             top = body.yview()
             body.config(state="normal")
             body.delete("1.0", "end")

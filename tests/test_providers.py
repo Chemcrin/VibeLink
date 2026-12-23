@@ -11,6 +11,7 @@ from aiohttp import web
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "pc"))
 from agents import RPC, Agent
+from interaction import reply_card
 from providers import parse
 
 
@@ -92,6 +93,72 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(denied.client.history)
         with self.assertRaises(ValueError):
             self.agent(images=False).send("test", "photo")
+
+    async def test_attachment_not_replayed_and_plain_choices(self):
+        a = self.agent()
+        a.send("first", None, extra="only-in-first-call")
+        await a.job
+        self.assertIn("only-in-first-call", str(self.calls[0]))
+        self.assertNotIn("only-in-first-call", str(a.state()))
+        a.reply = reply_card("选哪个？\nA. 修改样式\nB. 先跑测试")
+        self.assertEqual(a.reply["items"][0]["options"], ["修改样式", "先跑测试"])
+        uid = a.reply["id"]
+        a.answer(uid, ["先跑测试"])
+        await a.job
+        self.assertNotIn("only-in-first-call", str(self.calls[1]))
+        self.assertEqual(self.calls[1][1]["messages"][-1]["content"], "先跑测试")
+        with self.assertRaises(ValueError):
+            a.answer(uid, ["重复回答"])
+
+    async def test_codex_tools_and_questions(self):
+        a = Agent("gpt", Path.cwd, lambda: None)
+        rpc = RPC(a, "gpt")
+        rpc.session = "demo"
+        events = []
+        rpc.write = events.append
+        item = dict(id="tool-1", type="fileChange", changes=[dict(path="source.java")])
+        rpc.handle("item/started", dict(item=item))
+        rpc.handle("item/completed", dict(item=dict(**item, status="completed")))
+        rpc.handle("thread/tokenUsage/updated", dict(tokenUsage=dict(last=dict(totalTokens=512))))
+        rpc.handle("turn/plan/updated", dict(plan=[dict(step="测试", status="inProgress")]))
+        progress = a.state()["progress"]
+        self.assertEqual([progress[k] for k in ("tools", "finished", "files", "tokens")], [1, 1, 1, 512])
+        self.assertIn("测试", progress["plan"])
+        request = dict(
+            id=7,
+            method="item/tool/requestUserInput",
+            params=dict(
+                questions=[
+                    dict(
+                        id="q1", question="先做什么？", options=[dict(label="测试", description="跑测试")]
+                    ),
+                    dict(id="q2", question="说明", options=None),
+                ]
+            ),
+        )
+        a.request(rpc, request)
+        q = a.state()["question"]
+        self.assertEqual(q["items"][0]["hints"], ["跑测试"])
+        with self.assertRaises(ValueError):
+            a.answer(q["id"], ["测试"])
+        a.answer(q["id"], ["测试", "先检查"])
+        self.assertEqual(events[-1]["result"]["answers"]["q2"]["answers"], ["先检查"])
+        rpc.handle("serverRequest/resolved", dict(requestId=7))
+        self.assertIsNone(a.state()["question"])
+        request["params"]["questions"][0]["isSecret"] = True
+        a.request(rpc, request)
+        self.assertIsNone(a.state()["question"])
+        self.assertIn("error", events[-1])
+        a.request(
+            rpc,
+            dict(
+                id=8,
+                method="item/permissions/requestApproval",
+                params=dict(permissions={"network": {"enabled": True}}),
+            ),
+        )
+        a.answer(a.state()["question"]["id"], "deny")
+        self.assertEqual(events[-1]["result"], {"scope": "turn", "permissions": {}})
 
     def test_validation(self):
         for bad in [
