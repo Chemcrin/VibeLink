@@ -4,13 +4,13 @@
 
 ![模拟器中的配对、输入与回复](docs/preview.png)
 
-[下载最新版本](../../releases/latest) · [配置模型](docs/providers.md) · [GPL-3.0-only](LICENSE)
+[下载最新版本](https://github.com/Chemcrin/VibeLink/releases/latest) · [配置模型](docs/providers.md) · [GPL-3.0-only](LICENSE)
 
 ## 快速开始
 
 准备一台 Windows x64 电脑，安装含 Tk 和 py 启动器的 Python 3.11。手机和电脑需要处于同一可信的 IPv4 局域网。支持 Android 5.0 及以上的 APK 安装环境，无需 Google 服务或 USB 调试。
 
-1. 将发布包解压到可写目录。若使用纯源码，先按下方说明构建手机端，或将同版本的 `VibeLink.apk` 放在项目根目录。
+1. 下载文件名以 `-windows-android.zip` 结尾的发布包，解压到可写目录，里面已包含 APK。若使用纯源码，先按下方说明构建手机端，或将同版本的 `VibeLink.apk` 放在项目根目录。
 2. 电脑双击 `setup.cmd`。首次运行会创建独立 Python 环境、安装依赖并下载约 240 MB 的中文语音模型。默认使用 Hugging Face，访问困难时可在项目目录运行 `setup.cmd --mirror` 使用 HF Mirror。再次启动只需双击 `start.cmd`。
 3. 用手机浏览器扫电脑左侧安装码，或直接复制 APK 安装。打开声桥，扫右侧配对码。没有摄像头的设备也可从相册识别二维码，或用电脑的「复制配对串」和手机的「粘贴配对串」。
 4. 在电脑记事本点入编辑区。手机按住说话，松开、核对文字，点箭头。启用「松手即输入」可直接粘贴新录的一段话。操作会覆盖剪贴板，不会按回车。
