@@ -1,4 +1,4 @@
-package cn.vibelink.remote;
+package cn.vibelink.community;
 
 import android.app.*;
 import android.content.Intent;
@@ -253,7 +253,7 @@ public class Lens extends Activity implements TextureView.SurfaceTextureListener
                           new PlanarYUVLuminanceSource(
                               y, s.width, s.height, 0, 0, s.width, s.height, false);
                       String code = decode(src);
-                      if (code.startsWith("VL1|") && !done) {
+                      if (!done && (code.startsWith("VL1|") || code.startsWith("VL2|"))) {
                         done = true;
                         runOnUiThread(
                             () -> {

@@ -1,4 +1,4 @@
-package cn.vibelink.remote;
+package cn.vibelink.community;
 
 import android.content.Context;
 import android.graphics.*;

@@ -1,4 +1,4 @@
-package cn.vibelink.remote;
+package cn.vibelink.community;
 
 import android.app.*;
 import android.content.*;
@@ -14,6 +14,8 @@ import java.util.*;
 import org.json.*;
 
 final class Transfers {
+  static final int SAVE = 45;
+  private JSONObject offered;
   static final int FILES = 40, MOVIE = 41, RECORD = 42, LIVE = 43, ATTACH = 44;
   static final long LIMIT = 2L * 1024 * 1024 * 1024;
   final Main m;
@@ -60,6 +62,7 @@ final class Transfers {
     target = m.TO[m.selected];
     ArrayList<String> labels =
         new ArrayList<>(Arrays.asList("传文件到电脑 · 支持多选", "录制视频传到电脑", "视频取帧 · 拼图问 AI", "实时画面 · 投到电脑"));
+    labels.add("接收电脑文件");
     if (m.selected != 0) labels.add("附加文件给 " + m.LABEL[m.selected]);
     new AlertDialog.Builder(m)
         .setTitle("文件和视频")
@@ -80,11 +83,76 @@ final class Transfers {
                   m.camera(LIVE);
                   break;
                 case 4:
+                  receive();
+                  break;
+                case 5:
                   pick(ATTACH);
                   break;
               }
             })
         .show();
+  }
+
+  void receive() {
+    if (m.working || m.posting || m.holding || !m.online) return;
+    Link current = m.link;
+    m.working = true;
+    m.net.execute(() -> {
+      try {
+        JSONObject file = current.post("receive", new JSONObject());
+        m.main.post(() -> {
+          m.working = false;
+          if (m.isDestroyed() || current != m.link) return;
+          offered = file;
+          try {
+            m.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .setType("application/octet-stream").addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_TITLE, file.optString("name")), SAVE);
+          } catch (ActivityNotFoundException e) {
+            offered = null;
+            m.toast("无法打开系统文件选择器");
+          }
+        });
+      } catch (Exception e) {
+        m.main.post(() -> { m.working = false; m.toast(m.err(e)); });
+      }
+    });
+  }
+
+  void save(Uri uri) {
+    JSONObject file = offered;
+    offered = null;
+    if (uri == null || file == null || !"content".equals(uri.getScheme())) return;
+    Link current = m.link;
+    m.working = true;
+    m.holdLabel.setText("正在接收…");
+    m.net.execute(() -> {
+      String result;
+      try (OutputStream out = m.getContentResolver().openOutputStream(uri, "w")) {
+        if (out == null) throw new IOException("无法保存文件");
+        long size = file.getLong("size");
+        long offset = 0;
+        while (offset < size) {
+          if (cancelled || m.link != current) throw new IOException("接收已中止");
+          JSONObject part = current.post("receive", m.object("id", file.getString("id"), "offset", offset));
+          byte[] data = android.util.Base64.decode(part.getString("data"), 0);
+          if (data.length == 0 || offset + data.length > size) throw new IOException("文件长度已变化");
+          out.write(data);
+          offset += data.length;
+          long percent = offset * 100 / size;
+          m.main.post(() -> m.holdLabel.setText("接收 " + percent + "%"));
+        }
+        result = "已保存 " + file.getString("name");
+      } catch (Exception e) {
+        result = "文件接收未完成 · " + m.err(e);
+      }
+      String message = result;
+      m.main.post(() -> {
+        m.working = false;
+        m.holdLabel.setText("按住说话");
+        m.toast(message);
+      });
+    });
   }
 
   void pick(int code) {

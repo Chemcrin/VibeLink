@@ -4,6 +4,9 @@ import io
 import os
 import sys
 import threading
+import secrets
+import winreg
+import subprocess
 import time
 import tkinter as tk
 import traceback
@@ -30,12 +33,12 @@ FONT = "Microsoft YaHei UI"
 class Panel:
     def __init__(self, win, b, loop):
         self.win, self.b, self.loop = win, b, loop
-        win.title("声桥  ·  VibeLink 1.2")
+        win.title("声桥社区版  ·  VibeLink 1.5.0")
         win.configure(bg=BODY)
         win.resizable(False, False)
         self.scale = win.winfo_fpixels("1i") / 96
-        if win.winfo_screenheight() / self.scale < 820:
-            self.scale = win.winfo_screenheight() / 830
+        if win.winfo_screenheight() / self.scale < 870:
+            self.scale = win.winfo_screenheight() / 880
         win.tk.call("tk", "scaling", self.scale * 96 / 72)
         self.code = None
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -59,10 +62,21 @@ class Panel:
         self.status.pack(side="right", padx=self.u(26))
         body = tk.Frame(win, bg=BODY)
         body.pack(fill="x", padx=self.u(23), pady=self.u(16))
-        self.label(body, "手机和电脑连同一 Wi-Fi", 13, INK, True).pack(anchor="w")
-        self.label(body, f"{b.pc}    /    {b.ip}    ·    语音由本机转写", 10, GREY).pack(
-            anchor="w", pady=(self.u(3), self.u(14))
-        )
+        tunnel = b.tunnel()
+        self.label(
+            body,
+            "已启用外网隧道 · 手机和电脑不必在同一网络" if tunnel else "手机和电脑连同一 Wi-Fi",
+            13,
+            INK,
+            True,
+        ).pack(anchor="w")
+        self.label(
+            body,
+            f"{b.pc}    /    {(tunnel.replace('https://', '').split('?')[0]) if tunnel else b.ip}"
+            f"    ·    {'外网模式' if tunnel else '默认本机转写'}",
+            10,
+            GREY,
+        ).pack(anchor="w", pady=(self.u(3), self.u(14)))
         cards = tk.Frame(body, bg=BODY)
         cards.pack(fill="x")
         for i in range(2):
@@ -82,7 +96,9 @@ class Panel:
             if i:
                 self.pair, self.hint = label, hint
             else:
-                addr = f"http://{b.ip}:{DOWNLOAD}/VibeLink.apk"
+                self.install, self.install_hint = label, hint
+                addr = self.install_addr()
+                self.install_shown = addr
                 self.set_qr(label, addr)
                 hint.config(text=addr)
         row = tk.Frame(body, bg=WHITE)
@@ -107,14 +123,26 @@ class Panel:
         self.follow.pack(side="right")
         media = tk.Frame(body, bg=BODY)
         media.pack(fill="x", pady=(self.u(8), 0))
-        self.preview_button = self.btn(media, "实时画面", self.video)
+        self.preview_button = self.btn(media, "手机画面", self.video)
         self.preview_button.pack(side="left")
         self.btn(media, "文件收件箱", lambda: os.startfile(str(b.inbox.path))).pack(
             side="left", padx=self.u(6)
         )
-        self.label(media, "在手机点「文件」可投屏、取帧或传原件", 9, GREY).pack(
-            side="left", padx=self.u(3)
-        )
+        self.allow_screen = tk.BooleanVar(value=not b.screen_off.exists())
+        tk.Checkbutton(media, text="允许手机看屏", variable=self.allow_screen,
+                       command=self.toggle_screen, bg=BODY, fg=INK, font=(FONT, 10)).pack(side="left")
+        self.screen_status = self.label(media, "", 9, INK, True)
+        self.screen_status.pack(side="left", padx=self.u(5))
+        sharing = tk.Frame(body, bg=BODY)
+        sharing.pack(fill="x", pady=(self.u(6), 0))
+        self.send_file = self.btn(sharing, "发到手机", self.offer_file)
+        self.send_file.pack(side="left")
+        self.file_hint = self.label(sharing, "", 9, GREY)
+        self.file_hint.pack(side="left", padx=self.u(6))
+        self.run_key = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        self.startup = tk.BooleanVar(value=self.starts_at_login())
+        tk.Checkbutton(sharing, text="登录时启动声桥", variable=self.startup,
+                       command=self.toggle_startup, bg=BODY, fg=INK, font=(FONT, 10)).pack(side="right")
         self.video_window = None
         found = discover()
         info = "    ·    ".join(
@@ -161,8 +189,70 @@ class Panel:
         label.image = ImageTk.PhotoImage(im.resize((size, size), Image.Resampling.NEAREST))
         label.config(image=label.image, text="")
 
+    def install_addr(self):
+        u = self.b.tunnel()
+        if not u:
+            return f"http://{self.b.ip}:{DOWNLOAD}/VibeLink.apk"
+        base, sep, q = u.partition("?")
+        return base + "/VibeLink.apk" + ("?" + q if sep else "")
+
+    def starts_at_login(self):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.run_key) as key:
+                return bool(winreg.QueryValueEx(key, "VibeLinkCommunity")[0])
+        except OSError:
+            return False
+
+    def toggle_startup(self):
+        try:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, self.run_key) as key:
+                if self.startup.get():
+                    cmd = subprocess.list2cmdline([str(Path(sys.executable).with_name("pythonw.exe")),
+                                                  "-B", str(Path(__file__).with_name("desktop_launch.py")),
+                                                  "--remote" if self.b.tunnel() else "--lan"])
+                    winreg.SetValueEx(key, "VibeLinkCommunity", 0, winreg.REG_SZ, cmd)
+                else:
+                    winreg.DeleteValue(key, "VibeLinkCommunity")
+        except OSError:
+            self.startup.set(self.starts_at_login())
+            messagebox.showerror("启动设置", "无法修改当前用户的登录启动项")
+
+    def offer_file(self):
+        if self.b.offer:
+            self.b.offer = None
+            return
+        if not self.b.cfg.get("digest"):
+            return messagebox.showinfo("发到手机", "请先配对手机")
+        selected = filedialog.askopenfilename(title="选择发给已配对手机的文件")
+        if selected and self.b.cfg.get("digest"):
+            path = Path(selected)
+            try:
+                stat = path.stat()
+            except OSError:
+                return messagebox.showerror("发到手机", "文件不可用，请重新选择")
+            self.b.offer = (path, stat.st_size, stat.st_mtime_ns, secrets.token_urlsafe(18))
+
+    def toggle_screen(self):
+        try:
+            if self.allow_screen.get():
+                self.b.screen_off.unlink(missing_ok=True)
+            else:
+                self.b.screen_off.touch()
+                self.b.screen_last = 0
+        except OSError:
+            self.allow_screen.set(not self.b.screen_off.exists())
+            messagebox.showerror("看屏设置", "无法保存，请检查声桥目录权限")
+
     def tick(self):
         b = self.b
+        offer = b.offer
+        self.send_file.config(text="取消分享" if offer else "发到手机")
+        self.file_hint.config(text=offer[0].name[:20] if offer else "手机在「文件」中接收")
+        addr = self.install_addr()
+        if addr != getattr(self, "install_shown", None):
+            self.install_shown = addr
+            self.set_qr(self.install, addr)
+            self.install_hint.config(text=addr)
         paired = bool(b.cfg.get("digest"))
         active = paired and time.monotonic() - b.last < 5
         self.status.config(text="●  手机在线" if active else "○  等待重连" if paired else "○  等待配对")
@@ -197,8 +287,11 @@ class Panel:
         self.follow.config(text="正在跟随" if b.feed.path else "桌面任务")
         live = b.inbox.latest() is not None
         self.preview_button.config(
-            text="●  画面在线" if live else "实时画面", bg=ACCENT if live else "#DFE9DC"
+            text="●  画面在线" if live else "手机画面", bg=ACCENT if live else "#DFE9DC"
         )
+        watching = paired and self.allow_screen.get() and time.monotonic() - b.screen_last < 4
+        self.screen_status.config(text="● 手机正在查看电脑" if watching else "",
+                                  bg=ACCENT if watching else BODY)
         self.win.after(650, self.tick)
 
     def video(self):
@@ -309,10 +402,19 @@ class Panel:
             asyncio.run_coroutine_threadsafe(self.b.clear(), self.loop)
 
     def help(self):
+        tunnel = self.b.tunnel()
         messagebox.showinfo(
             "连接帮助",
-            "两台设备使用同一 Wi-Fi，关闭手机上的代理和访客网络隔离。\n\n"
-            "下载也可在手机浏览器输入 http://" + self.b.ip + ":" + str(DOWNLOAD) + "/\n\n"
+            (
+                "当前为外网模式：电脑端已通过公网隧道转发，手机只需能上网，不必和电脑在同一网络。\n"
+                "首次安装用浏览器扫左侧码，再用声桥扫右侧码。已配对的手机请直接覆盖安装。\n"
+                "从 1.3.0 起，手机连接后自动下载新版，按系统提示安装。更换语音识别方式请点手机右上角「已连接」→「设置与历史」。\n\n"
+                if tunnel
+                else "两台设备使用同一 Wi-Fi，关闭手机上的代理和访客网络隔离。\n\n"
+            )
+            + "下载也可在手机浏览器输入 "
+            + (self.install_addr() if tunnel else "http://" + self.b.ip + ":" + str(DOWNLOAD) + "/")
+            + "\n\n"
             "如 Windows 阻止连接，请查阅随附说明。手机安装后，在声桥内扫码配对。\n\n"
             "电脑输入会覆盖剪贴板。AI 直发会按回车，请保持原会话输入框聚焦。手机可关闭直发。",
         )
@@ -333,11 +435,18 @@ def main():
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, daemon=True).start()
     b = None
+    relay = None
     try:
         if not APK.is_file():
             raise ValueError("请把 VibeLink.apk 放回声桥目录")
-        b = Bridge()
+        external = os.getenv("VIBELINK_REMOTE") == "1"
+        if external:
+            import remote
+
+        b = Bridge(relay_url=remote.RELAY_URL if external else "")
         asyncio.run_coroutine_threadsafe(b.start(), loop).result(10)
+        if external:
+            relay = asyncio.run_coroutine_threadsafe(remote.main(), loop)
         Panel(win, b, loop)
         win.deiconify()
         win.mainloop()
@@ -350,6 +459,8 @@ def main():
             else str(e),
         )
     finally:
+        if relay:
+            relay.cancel()
         if b:
             try:
                 asyncio.run_coroutine_threadsafe(b.close(), loop).result(10)

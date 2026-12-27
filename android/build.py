@@ -58,7 +58,7 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
             "-validity",
             9000,
             "-dname",
-            "CN=VibeLink Local",
+            "CN=VibeLink Community",
             "-keystore",
             key,
             "-storetype",

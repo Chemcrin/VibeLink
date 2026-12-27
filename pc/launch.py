@@ -27,7 +27,7 @@ if missing or sys.version_info[:2] != (3, 11):
         0, "请使用 Python 3.11 x64 并按照使用说明安装依赖。\n缺少 " + ", ".join(missing), "声桥", 16
     )
     sys.exit(1)
-folder = Path(os.environ["LOCALAPPDATA"]) / "VibeLink"
+folder = Path(os.environ["LOCALAPPDATA"]) / "VibeLinkCommunity"
 folder.mkdir(exist_ok=True)
 with (folder / "launcher.log").open("wb") as log:
     subprocess.Popen(

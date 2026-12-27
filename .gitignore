@@ -55,3 +55,16 @@ local.properties
 .ruff_cache/
 .DS_Store
 Thumbs.db
+
+*.orig
+android/src.orig/
+tools/easytier/
+外网模式*.md
+
+*.pfx
+*.jceks
+**/secrets/
+*.local.json
+remote_url.txt
+screen.off
+sayhand_home.txt

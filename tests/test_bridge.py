@@ -1,8 +1,11 @@
 """Exercise a disposable loopback-only bridge without any phone, API or real clipboard."""
 
 import asyncio
+import base64
+import hashlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -66,6 +69,139 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             paste.assert_called_once()
         await self.b.clear()
         await self.post("state", status=401)
+
+    async def test_update_requires_pairing_and_tracks_replacement(self):
+        await self.post("update", status=401)
+        await self.pair()
+        apk = self.root / "update.apk"
+        for stamp, value in enumerate((b"old", b"new"), start=1700000000):
+            apk.write_bytes(value)
+            os.utime(apk, (stamp, stamp))
+            with patch.object(bridge, "APK", apk):
+                info = await self.post("state")
+                self.assertEqual(info["apkSha256"], hashlib.sha256(value).hexdigest())
+                self.assertEqual(base64.b64decode((await self.post("update"))["apk"]), value)
+
+    async def test_screen_is_read_only_and_on_demand(self):
+        with patch.object(bridge, "screen_frame", create=True, return_value=(b"jpeg", 2, None)) as grab, \
+             patch.object(self.b, "action") as action:
+            await self.post("screen", status=401)
+            await self.pair()
+            await self.post("state")
+            grab.assert_not_called()
+            first = await self.post("screen", {"monitor": 2})
+            grab.assert_called_once_with(2, "高清", None)
+            self.assertEqual(first["count"], 2)
+            self.assertEqual(base64.b64decode(first["jpeg"]), b"jpeg")
+            again = await self.post("screen", {"monitor": 2, "last": first["rev"]})
+            self.assertNotIn("jpeg", again)
+            self.b.screen_off.touch()
+            self.assertTrue((await self.post("screen"))["blocked"])
+            self.assertEqual(grab.call_count, 2)
+            action.assert_not_called()
+
+    async def test_screen_cannot_return_frames_after_revocation_or_switch_off(self):
+        await self.pair()
+        def revoke(*_):
+            self.b.cfg.pop("digest")
+            return b"private", 1, None
+
+        def disable(*_):
+            self.b.screen_off.touch()
+            return b"private", 1, None
+
+        with patch.object(bridge, "screen_frame", create=True, side_effect=revoke):
+            await self.post("screen", status=401)
+        await self.pair()
+        with patch.object(bridge, "screen_frame", create=True, side_effect=disable):
+            self.assertEqual(await self.post("screen"), {"blocked": True})
+
+    async def test_offer_is_bound_to_one_file_and_pairing(self):
+        await self.post("receive", status=401)
+        await self.pair()
+        await self.post("receive", status=400)
+        path = self.root / "report.txt"
+        content = os.urandom(600000)
+        path.write_bytes(content)
+        self.b.offer = (path, len(content), path.stat().st_mtime_ns, "offer-1")
+        info = await self.post("receive")
+        self.assertEqual(info, dict(name=path.name, size=len(content), id="offer-1"))
+        await self.post("receive", dict(id="other", offset=0), 400)
+        await self.post("receive", dict(id="offer-1", offset=-1), 400)
+        chunks = []
+        for offset in (0, 524288):
+            reply = await self.post("receive", dict(id="offer-1", offset=offset))
+            chunks.append(base64.b64decode(reply["data"]))
+        self.assertEqual(b"".join(chunks), content)
+        await self.b.clear()
+        self.assertIsNone(self.b.offer)
+
+    async def test_pause_resume_and_automatic_confirmation(self):
+        await self.pair()
+        hand = self.b.hand
+        with patch.object(hand, "state", side_effect=lambda: {"paused": hand.paused}), \
+             patch.object(hand, "send") as send:
+            hand.handle_event(dict(ev="takeover"))
+            request = dict(to="@sayhand", op="resume", nonce="resume-request-1")
+            await self.post("action", request)
+            await self.post("action", request)
+            await self.post("action", dict(request, nonce="resume-request-2"), 400)
+            hand.handle_event(dict(ev="confirm_asked"))
+            await self.post("action", dict(to="@sayhand", op="send", execute=True, handsfree=True,
+                                          nonce="speech-confirm-01", text="确认"), 400)
+            send.assert_awaited_once_with("继续")
+
+    async def test_sayhand_optional(self):
+        await self.pair()
+        with patch.object(bridge.sayhand, "EXE", self.root / "missing.exe"):
+            self.assertIsNone((await self.post("state"))["sayhand"])
+
+    @patch.object(bridge.sayhand, "EXE", Path(__file__))
+    async def test_follow_display_quality_and_notifications(self):
+        await self.pair()
+        await self.post("alerts", status=200)
+        self.b.hand.handle_event(dict(ev="call", action={"name": "type_text", "chars": 15}))
+        self.assertEqual(self.b.hand.status, "输入文字")
+        self.b.hand.handle_event(dict(ev="display", to=2))
+        self.b.hand.handle_event(dict(ev="step", action="click(430, 512)", result="Done"))
+        with patch.object(self.b.hand, "state", return_value=dict(running=True, display=2)), \
+             patch.object(bridge, "screen_frame", return_value=(b"frame", 2, [0.4, 0.8])) as grab:
+            response = await self.post("screen", dict(monitor=1, follow=True, quality="原画"))
+            grab.assert_called_once_with(2, "原画", [430, 512])
+            self.assertTrue(response["target"])
+            self.assertEqual(response["monitor"], 2)
+            self.assertEqual(response["cursor"], [0.4, 0.8])
+            await self.post("screen", dict(quality="unknown"), 400)
+        self.b.hand.handle_event(dict(ev="task_end", why="完成", steps=1))
+        first = (await self.post("alerts"))["sayhand"]["signal"]
+        self.assertEqual(first["kind"], "done")
+        self.assertEqual(first, (await self.post("state"))["sayhand"]["signal"])
+
+    async def test_voice_engine_is_explicit(self):
+        await self.pair()
+        pcm = b"\x01\x00" * 8000
+        with patch.object(bridge.sayhand, "transcribe", return_value="cloud") as cloud, \
+             patch.object(self.b.speech, "decode", return_value="local") as local:
+            for suffix, result in (("", "local"), ("&asr=sayhand", "cloud")):
+                async with self.http.post(
+                    self.endpoint + "voice?rate=16000" + suffix, data=pcm, ssl=self.ssl
+                ) as r:
+                    self.assertEqual((await r.json())["text"], result)
+            cloud.assert_awaited_once_with(pcm, 16000)
+            local.assert_called_once_with(pcm, 16000)
+
+    async def test_sayhand_requires_opt_in_and_deduplicates(self):
+        payload = dict(to="@sayhand", op="send", text="停止", nonce="sayhand-command-001")
+        with patch.object(self.b.hand, "send") as send, patch.object(self.b.hand, "close") as close:
+            await self.post("action", dict(payload, execute=True), 401)
+            await self.pair()
+            await self.post("action", payload, 400)
+            send.assert_not_called()
+            await self.post("action", dict(payload, execute=True))
+            await self.post("action", dict(payload, execute=True))
+            send.assert_awaited_once_with("停止")
+            await self.post("action", dict(payload, op="stop", nonce="sayhand-command-002"))
+            close.assert_awaited_once()
 
     async def test_provider_sync_does_not_transfer_secrets(self):
         await self.pair()

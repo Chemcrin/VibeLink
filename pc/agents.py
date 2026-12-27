@@ -266,6 +266,7 @@ class Agent:
         self.provider = provider or next(p for p in BUILTIN if p.id == kind)
         self.kind, self.root, self.change = kind, root, change
         self.client = self.job = None
+        self.signal = None
         self.log = []
         self.questions = {}
         self.reply = None
@@ -321,6 +322,7 @@ class Agent:
             status="等你回复" if q else self.status,
             busy=bool(self.job),
             log=self.log,
+            signal=self.signal,
             question=q[0] if q else self.reply,
             pending=len(self.questions) or int(bool(self.reply)),
             progress=self.progress.snapshot() if self.log else None,
@@ -496,6 +498,16 @@ class Agent:
                 await self.client.close()
                 self.client = None
         finally:
+            if self.status in ("已完成", "可以回复", "出错了"):
+                text = self.status
+                for item in reversed(self.log):
+                    if item["type"] == "me":
+                        break
+                    if item["type"] in ("ai", "error"):
+                        text = item["text"]
+                        break
+                self.signal = dict(id=str(time.time_ns()), kind="error" if self.status == "出错了" else "done",
+                                   text=text[:1500])
             self.progress.end = time.monotonic()
             self.questions.clear()
             self.job = None
@@ -516,6 +528,7 @@ class Agent:
         self.reply = None
         self.part = None
         if not stop:
+            self.signal = None
             self.log.clear()
         self.status = "已停止" if stop else "就绪"
         self.change()

@@ -1,4 +1,4 @@
-package cn.vibelink.remote;
+package cn.vibelink.community;
 
 import android.content.SharedPreferences;
 import java.io.*;
@@ -11,17 +11,37 @@ import javax.net.ssl.*;
 import org.json.JSONObject;
 
 final class Link {
-  final String host, pin, token;
+  final String host, pin, token, query;
+  final boolean remote;
   final SSLSocketFactory socketFactory;
 
   Link(String host, String pin, String token) throws Exception {
+    String base = host, q = "";
+    int qm = host.indexOf('?');
+    if (host.startsWith("https://") && qm > 0) {
+      base = host.substring(0, qm);
+      q = host.substring(qm + 1);
+      host = base;
+    }
+    this.remote = host.startsWith("https://");
+    this.pin = pin;
+    this.token = token;
+    this.query = q;
+    if (remote) {
+      // 外网模式（VL2）：host 是电脑端给出的完整 https 基地址（可带 ?sharecode=... 查询串）。
+      // TLS 由系统证书库校验，不再固定电脑自签名证书。
+      while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+      if (!base.matches("https://[A-Za-z0-9.-]+(:\\d{1,5})?") || (q.length() > 0 && !q.matches("[A-Za-z0-9_=&%.+-]+")))
+        throw new IOException("请扫描电脑端右侧的配对码");
+      this.host = base;
+      this.socketFactory = null;
+      return;
+    }
     if (!host.matches(
             "(?:192\\.168|10\\.\\d{1,3}|172\\.(?:1[6-9]|2\\d|3[01]))\\.\\d{1,3}\\.\\d{1,3}")
         || !pin.matches("[0-9a-f]{64}")
         || !InetAddress.getByName(host).isSiteLocalAddress()) throw new IOException("请扫描电脑端右侧的配对码");
     this.host = host;
-    this.pin = pin;
-    this.token = token;
     SSLContext sc = SSLContext.getInstance("TLS");
     sc.init(
         null,
@@ -47,6 +67,11 @@ final class Link {
     socketFactory = sc.getSocketFactory();
   }
 
+  /** 用于界面展示的简短主机名：外网模式下去掉 https:// 前缀与查询串。 */
+  String shortHost() {
+    return remote ? host.substring("https://".length()) : host;
+  }
+
   boolean match(java.security.cert.Certificate cert) {
     try {
       StringBuilder sb = new StringBuilder();
@@ -60,13 +85,21 @@ final class Link {
 
   static Link pair(String code, SharedPreferences prefs) throws Exception {
     String[] a = code.split("\\|", -1);
-    if (a.length != 4 || !a[0].equals("VL1") || !a[3].matches("[a-zA-Z0-9_-]{25,40}"))
-      throw new IOException("请扫描电脑端右侧的配对码");
-    Link l = new Link(a[1], a[2], "");
-    JSONObject res = l.post("pair", new JSONObject().put("device", "Android").put("key", a[3]));
+    String host, pin = "", key;
+    if (a.length == 4 && a[0].equals("VL1")) {
+      host = a[1];
+      pin = a[2];
+      key = a[3];
+    } else if (a.length == 3 && a[0].equals("VL2")) {
+      host = a[1];
+      key = a[2];
+    } else throw new IOException("请扫描电脑端右侧的配对码");
+    if (!key.matches("[a-zA-Z0-9_-]{25,40}")) throw new IOException("请扫描电脑端右侧的配对码");
+    Link l = new Link(host, pin, "");
+    JSONObject res = l.post("pair", new JSONObject().put("device", "Android").put("key", key));
     String t = res.getString("token");
-    prefs.edit().putString("host", a[1]).putString("pin", a[2]).putString("token", t).apply();
-    return new Link(a[1], a[2], t);
+    prefs.edit().putString("host", host).putString("pin", pin).putString("token", t).apply();
+    return new Link(host, pin, t);
   }
 
   JSONObject post(String route, JSONObject data) throws Exception {
@@ -82,21 +115,31 @@ final class Link {
   }
 
   JSONObject stream(String route, InputStream data, long length, Meter meter) throws Exception {
-    HttpsURLConnection c =
-        (HttpsURLConnection)
-            new URL("https://" + host + ":17662/" + route).openConnection(Proxy.NO_PROXY);
-    c.setSSLSocketFactory(socketFactory);
-    c.setHostnameVerifier(
-        (h, s) -> {
-          try {
-            return host.equals(h) && match(s.getPeerCertificates()[0]);
-          } catch (Exception e) {
-            return false;
-          }
-        });
+    String address;
+    if (remote) {
+      address = host + "/" + route;
+      if (!query.isEmpty()) address += (route.indexOf('?') >= 0 ? "&" : "?") + query;
+    } else {
+      address = "https://" + host + ":17662/" + route;
+    }
+    HttpsURLConnection c = (HttpsURLConnection) new URL(address).openConnection(Proxy.NO_PROXY);
+    if (!remote) {
+      c.setSSLSocketFactory(socketFactory);
+      c.setHostnameVerifier(
+          (h, s) -> {
+            try {
+              return host.equals(h) && match(s.getPeerCertificates()[0]);
+            } catch (Exception e) {
+              return false;
+            }
+          });
+    }
     c.setInstanceFollowRedirects(false);
-    c.setConnectTimeout(3500);
-    c.setReadTimeout(route.startsWith("state") || route.equals("frame") ? 4500 : 35000);
+    c.setConnectTimeout(remote ? 8000 : 3500);
+    c.setReadTimeout(
+        route.startsWith("state") || route.equals("frame") || route.equals("screen") || route.equals("alerts")
+            ? (remote ? 12000 : 4500)
+            : 35000);
     c.setUseCaches(false);
     c.setRequestMethod("POST");
     c.setDoOutput(true);
@@ -105,7 +148,14 @@ final class Link {
         route.startsWith("voice") || route.startsWith("upload") || route.startsWith("frame")
             ? "application/octet-stream"
             : "application/json");
-    if (!token.isEmpty()) c.setRequestProperty("Authorization", "Bearer " + token);
+    if (!token.isEmpty())
+      c.setRequestProperty(remote ? "X-VL-Auth" : "Authorization", "Bearer " + token);
+    if (remote) {
+      try {
+        c.setRequestProperty("Connection", "close");
+      } catch (Exception ignored) {
+      }
+    }
     c.setFixedLengthStreamingMode(length);
     try {
       try (OutputStream os = c.getOutputStream()) {
@@ -139,8 +189,8 @@ final class Link {
       }
     } catch (SSLException e) {
       throw new IOException("证书验证失败，请重新配对");
-    } catch (SocketTimeoutException | ConnectException | NoRouteToHostException e) {
-      throw new IOException("连接超时，请检查电脑和 Wi-Fi");
+    } catch (SocketTimeoutException | ConnectException | NoRouteToHostException | UnknownHostException e) {
+      throw new IOException("连接超时，请检查电脑端外网模式是否在运行");
     } finally {
       c.disconnect();
     }

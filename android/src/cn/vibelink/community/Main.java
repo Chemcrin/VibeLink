@@ -1,4 +1,4 @@
-package cn.vibelink.remote;
+package cn.vibelink.community;
 
 import android.Manifest;
 import android.app.*;
@@ -39,6 +39,8 @@ public class Main extends Activity {
   ExecutorService net = Executors.newFixedThreadPool(3);
   SharedPreferences prefs;
   Link link;
+  final Updates updates = new Updates(this);
+  boolean handApproved;
   JSONObject info = new JSONObject(), agents = new JSONObject();
   String rev = "", lastAsked = "", pcNotice = "", fault = "正在连接", desktopNote = "";
   boolean visible, online, posting, polling, quick, asking, working;
@@ -69,7 +71,7 @@ public class Main extends Activity {
         public void run() {
           if (!visible) return;
           if (link != null && !polling) poll();
-          main.postDelayed(this, online ? 950 : 1800);
+          main.postDelayed(this, online ? 1500 : 2500);
         }
       };
 
@@ -134,7 +136,11 @@ public class Main extends Activity {
 
   String err(Exception e) {
     String s = e.getMessage();
-    return s != null && s.matches("(?s).*[\u3400-\u9fff].*") ? s : "无法连接电脑，请检查 Wi-Fi 和配对状态";
+    if (s != null && s.matches("(?s).*[\u3400-\u9fff].*"))
+      return s.length() > 80 ? s.substring(0, 80) : s;
+    String n = e.getClass().getSimpleName();
+    String d = n + (s == null || s.isEmpty() ? "" : " " + s);
+    return "连接失败：" + (d.length() > 76 ? d.substring(0, 76) : d);
   }
 
   void buzz(int ms) {
@@ -177,6 +183,7 @@ public class Main extends Activity {
   protected void onResume() {
     super.onResume();
     visible = true;
+    updates.resume();
     main.removeCallbacks(ticker);
     main.post(ticker);
   }
@@ -305,7 +312,7 @@ public class Main extends Activity {
     pad(box, shortView ? 12 : 24, shortView ? 6 : 20);
     box.addView(txt("先打开电脑端「声桥」", 18, INK, true));
     gap(box, 8);
-    box.addView(txt("连接相同 Wi-Fi，扫描电脑右侧的配对码", 14, GREY, false));
+    box.addView(txt("扫描电脑右侧的配对码，外网模式无需同一 Wi-Fi", 14, GREY, false));
     gap(box, 24);
     TextView start = button("扫码连接电脑", INK, LIME, 17);
     start.setOnClickListener(v -> camera(SCAN));
@@ -338,6 +345,14 @@ public class Main extends Activity {
     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     base();
     status.setOnClickListener(v -> settings());
+    TextView screen = button("看电脑", INK, LIME, 13);
+    screen.setOnClickListener(v -> {
+      if (working || holding || posting) toast("请等当前输入结束");
+      else if (!online) toast("请先连接电脑");
+      else startActivity(new Intent(this, Screen.class));
+    });
+    top.addView(screen, top.indexOfChild(status), lp(-2, d(38)));
+    top.addView(new Space(this), top.indexOfChild(status), lp(d(8), 1));
     strip = new HorizontalScrollView(this);
     strip.setFillViewport(true);
     strip.setHorizontalScrollBarEnabled(false);
@@ -372,7 +387,8 @@ public class Main extends Activity {
         (v, on) -> {
           if (binding) return;
           String key = info.optString("direct");
-          if (selected != 0) prefs.edit().putBoolean("aiQuick", on).apply();
+          if (hand()) prefs.edit().putBoolean("handQuick", on).apply();
+          else if (selected != 0) prefs.edit().putBoolean("aiQuick", on).apply();
           else if (key.isEmpty()) quick = on;
           else if (info.optBoolean("browser")) {
             browserKey = "";
@@ -423,7 +439,10 @@ public class Main extends Activity {
     mid.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
     ask = button("", INK, WARM, 14);
     ask.setMaxLines(2);
-    ask.setOnClickListener(v -> question());
+    ask.setOnClickListener(v -> {
+      if (hand()) action(object("op", "resume"), false);
+      else question();
+    });
     body.addView(ask, lp(-1, d(54)));
     LinearLayout bottom = line(1);
     composer = bottom;
@@ -488,6 +507,10 @@ public class Main extends Activity {
     lens.setOnClickListener(
         v -> {
           if (holding || posting || working) return;
+          if (hand()) {
+            toast("SayHand 直接查看电脑屏幕，请发送语音或文字");
+            return;
+          }
           new AlertDialog.Builder(this)
               .setTitle("添加画面")
               .setItems(
@@ -502,7 +525,10 @@ public class Main extends Activity {
     gap(controls, 7);
     TextView media = button("文件", INK, SOFT, 14);
     pad(media, 4, 4);
-    media.setOnClickListener(v -> files.menu());
+    media.setOnClickListener(v -> {
+      if (hand()) files.receive();
+      else files.menu();
+    });
     controls.addView(media, lp(d(54), d(60)));
     gap(controls, 7);
     voice = line(0);
@@ -535,7 +561,12 @@ public class Main extends Activity {
     render(true);
   }
 
+  boolean hand() {
+    return "@sayhand".equals(TO[selected]);
+  }
+
   boolean automatic() {
+    if (hand()) return prefs.getBoolean("handQuick", true);
     if (selected != 0) return prefs.getBoolean("aiQuick", true);
     String key = info.optString("direct");
     if (key.isEmpty()) return quick;
@@ -604,6 +635,18 @@ public class Main extends Activity {
     phrases.addView(row, new FrameLayout.LayoutParams(-2, -1));
     ArrayList<String> all = new ArrayList<>(Arrays.asList(COMMON));
     String custom = prefs.getString("phrases", "");
+    String customCommands = prefs.getString("commands", "");
+    if (hand() && !customCommands.isEmpty()) {
+      for (String line : customCommands.split("\n")) {
+        String[] parts = line.split("=", 2);
+        if (parts.length != 2) continue;
+        TextView command = button(parts[0].trim(), INK, LIME, 13);
+        command.setOnClickListener(v -> phrase(parts[1].trim(), true));
+        command.setOnLongClickListener(v -> { phrase(parts[1].trim(), false); return true; });
+        row.addView(command, lp(-2, d(34)));
+        gap(row, 7);
+      }
+    }
     if (!custom.isEmpty()) all.addAll(1, Arrays.asList(custom.split("\n")));
     for (String raw : all) {
       String phrase = raw.trim();
@@ -690,6 +733,7 @@ public class Main extends Activity {
             if (!holding && !working && !posting && !asking && selected != tab) {
               drafts[selected] = input.getText().toString();
               selected = tab;
+              shortcuts();
               input.setText(drafts[selected]);
               input.setSelection(input.length());
               scroll.scrollTo(0, 0);
@@ -705,10 +749,12 @@ public class Main extends Activity {
 
   void config(JSONArray list) {
     if (list == null || list.length() > 12) return;
-    if (posting || working || asking) {
+    if (posting || working || asking || holding) {
       rev = "";
       return;
     }
+    if (info.optJSONObject("sayhand") != null)
+      list.put(object("id", "@sayhand", "label", "SayHand", "images", false));
     String[] ids = new String[list.length() + 1], names = new String[ids.length];
     boolean[] vision = new boolean[ids.length];
     ids[0] = "pc";
@@ -738,6 +784,7 @@ public class Main extends Activity {
     TO = ids;
     LABEL = names;
     acceptsImages = vision;
+    shortcuts();
     drafts = text;
     images = pics;
     rebuildTabs();
@@ -747,29 +794,56 @@ public class Main extends Activity {
     adaptive();
   }
 
+  boolean cloud() {
+    return prefs.getBoolean("cloudSpeech", false);
+  }
+
   void settings() {
     String s =
-        info.optString("pc", link.host)
+        info.optString("pc", link.shortHost())
             + "   ·   "
-            + link.host
+            + link.shortHost()
             + "\n\n当前项目   "
             + info.optString("root", "等待连接")
             + "\n语音识别   "
-            + info.optString("asr", "等待连接")
-            + "\n\nAI 直发会粘贴并按回车，请先点好聊天框。普通电脑输入仅粘贴。AI 标签可关闭松手发送。长按常用语可先编辑。保持前台接收进度和问题。";
+            + (cloud() ? "SayHand · DeepSeek 云端" : info.optString("asr", "等待连接"))
+            + "\n\nAI 直发会粘贴并按回车。SayHand 可直接操作电脑。连接后自动检查并下载新版。";
     new AlertDialog.Builder(this)
         .setTitle("电脑连接")
         .setMessage(s)
+        .setNeutralButton("设置与历史", (dialog, which) ->
+            new AlertDialog.Builder(this)
+                .setTitle("设置与历史")
+                .setItems(new String[]{"本机识别" + (!cloud() ? " ✓" : ""),
+                    "SayHand 云端识别" + (cloud() ? " ✓" : ""), "检查更新 / 安装新版",
+                    "任务提醒与语音播报", "查看对话历史", "自定义快捷指令", "接收电脑文件"},
+                    (d, i) -> {
+                      if (i == 3) Tasks.settings(this);
+                      else if (i == 4) Tasks.history(this);
+                      else if (i == 5) Tasks.commands(this);
+                      else if (i == 6) files.receive();
+                      else if (i == 2) updates.check(true);
+                      else if (i == 0) {
+                        prefs.edit().putBoolean("cloudSpeech", false).apply();
+                        toast("已使用电脑本机识别");
+                      } else confirm("使用 SayHand 云端识别？",
+                          "所有标签的录音将由电脑发给 DeepSeek 转写，使用 SayHand 的密钥，可能产生费用。只切换识别方式不会启动桌面操作。",
+                          "启用", () -> {
+                            prefs.edit().putBoolean("cloudSpeech", true).apply();
+                            toast("已使用 SayHand 云端识别");
+                          });
+                    }).show())
         .setNegativeButton("返回", null)
         .setPositiveButton(
-            "更换电脑",
+            online ? "更换电脑" : "返回配对页",
             (a, b) ->
                 confirm(
                     "断开这台电脑？",
-                    "下次连接时需在电脑端点「重新配对」。",
+                    "这会移除手机保存的连接。电脑右侧已有二维码时，直接扫码即可。仅在没有二维码且需要撤销旧授权时，才点电脑端「重新配对」。",
                     "断开",
                     () -> {
-                      prefs.edit().clear().apply();
+                      stopService(new Intent(this, TaskWatch.class));
+                      prefs.edit().remove("host").remove("pin").remove("token").apply();
                       link = null;
                       recreate();
                     }))
@@ -777,6 +851,8 @@ public class Main extends Activity {
   }
 
   JSONObject state(int tab) {
+    if ("@sayhand".equals(TO[tab])) return info.optJSONObject("sayhand") != null
+        ? info.optJSONObject("sayhand") : new JSONObject();
     JSONObject a = agents.optJSONObject(TO[tab]);
     return a == null ? new JSONObject() : a;
   }
@@ -803,7 +879,8 @@ public class Main extends Activity {
     fast.setChecked(automatic());
     binding = false;
     taskControl.setVisibility(pc ? 8 : 0);
-    taskControl.setText(a.optBoolean("busy") ? "停止任务" : "新对话");
+    taskControl.setText(hand() ? "停止执行" : a.optBoolean("busy") ? "停止任务" : "新对话");
+    taskControl.setEnabled(!hand() || online && !posting);
     boolean follow = pc && a.has("name");
     note.setText(
         !online
@@ -829,7 +906,9 @@ public class Main extends Activity {
               + (permission ? "需要授权  ·  点击查看操作  ›" : "回复  ›  " + first));
       ask.setEllipsize(TextUtils.TruncateAt.END);
     }
-    ask.setVisibility(q == null ? 8 : 0);
+    boolean paused = online && hand() && a.optBoolean("paused");
+    if (paused) ask.setText("已暂停   ·   点此继续执行");
+    ask.setVisibility(q != null || paused ? 0 : 8);
     input.setHint(
         follow
             ? (direct && automatic() ? "回车发送到 " : "仅粘贴到 ") + dest
@@ -855,7 +934,11 @@ public class Main extends Activity {
     icon.invalidate();
     if (!online) {
       place.setText("正在连接电脑");
-      sub.setText("请保持电脑端打开\n" + link.host);
+      sub.setText(fault + "\n点右上角「重连中」可返回配对页");
+    } else if (hand()) {
+      place.setText("SayHand · 操作电脑");
+      sub.setText(st + "\n" + (cloud() ? "云端识别" : "本机识别")
+          + (automatic() ? " · 松手发送" : " · 点箭头发送"));
     } else if (pc) {
       String s = info.optString("target", "");
       place.setText("0".equals(info.optString("hwnd")) ? s : "输入到 " + s);
@@ -913,6 +996,8 @@ public class Main extends Activity {
                   if (!info.optString("hwnd").equals(res.optString("hwnd"))) pcNotice = "";
                   info = res;
                   online = true;
+                  Tasks.observe(this, res);
+                  updates.check(false);
                   rev = res.optString("rev", "");
                   boolean update = res.has("agents");
                   if (update) {
@@ -951,7 +1036,7 @@ public class Main extends Activity {
                       }
                     }
                   }
-                  render(update);
+                  render(update || hand());
                 });
           } catch (Exception e) {
             main.post(
@@ -972,6 +1057,11 @@ public class Main extends Activity {
   }
 
   void manage() {
+    if (hand()) {
+      handApproved = false;
+      action(object("op", "stop"), false);
+      return;
+    }
     boolean stop = state(selected).optBoolean("busy");
     confirm(
         stop ? "停止任务？" : "新建对话？",
@@ -1126,6 +1216,23 @@ public class Main extends Activity {
     }
     String text = input.getText().toString().trim();
     byte[] pic = images[selected];
+    if (hand()) {
+      if (text.isEmpty() || pic != null || !files.empty()) {
+        toast("请说出或输入一条文字指令");
+        return;
+      }
+      JSONObject command = object("op", "send", "execute", true, "text", text);
+      if (handApproved && info.optJSONObject("sayhand") != null
+          && info.optJSONObject("sayhand").optBoolean("running")) action(command, true);
+      else confirm("启动 SayHand 正式执行？",
+          "电脑屏幕截图和指令会发给模型，可能产生费用。它能点击和输入。本次会话后续指令按开关直接发送，可点「停止执行」退出。\n\n" + text,
+          "执行", () -> {
+            if (!hand() || !input.getText().toString().trim().equals(text)) return;
+            handApproved = true;
+            action(command, true);
+          });
+      return;
+    }
     if (pic == null && text.isEmpty() && files.empty()) {
       toast("先说话、打字或拍照");
       return;
@@ -1208,6 +1315,7 @@ public class Main extends Activity {
                   posting = false;
                   holdLabel.setText("按住说话");
                   if (sent) {
+                    if (tab != 0) Tasks.remember(this, "我 → " + LABEL[tab], original);
                     if (!keepText && input.getText().toString().equals(original)) {
                       input.setText("");
                       root.requestFocus();
@@ -1220,7 +1328,7 @@ public class Main extends Activity {
                     showImage();
                     if (tab == 0) pcNotice = result.optString("note");
                   }
-                  if (tab == 0 || !sent) toast(result.optString("note"));
+                  if (tab == 0 || hand() || !sent) toast(result.optString("note"));
                   refresh();
                 });
           } catch (Exception e) {
@@ -1286,37 +1394,43 @@ public class Main extends Activity {
     return "松开转写\n上滑取消";
   }
 
+  static AudioRecord microphone() throws IOException {
+    AudioRecord rec = null;
+    int chan = AudioFormat.CHANNEL_IN_MONO, format = AudioFormat.ENCODING_PCM_16BIT;
+    outer:
+    for (int candidate : new int[] {16000, 48000, 44100, 8000}) {
+      int min = AudioRecord.getMinBufferSize(candidate, chan, format);
+      if (min <= 0) continue;
+      for (int source :
+          new int[] {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC
+          }) {
+        try {
+          rec = new AudioRecord(source, candidate, chan, format, Math.max(6400, min * 2));
+          if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
+            rec.startRecording();
+            if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
+              break outer;
+            }
+          }
+        } catch (Exception ignored) {
+        }
+        if (rec != null) {
+          rec.release();
+          rec = null;
+        }
+      }
+    }
+    if (rec == null) throw new IOException("无法使用麦克风");
+    return rec;
+  }
+
   void record() {
     AudioRecord rec = null;
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     try {
-      int rate = 16000, chan = AudioFormat.CHANNEL_IN_MONO, format = AudioFormat.ENCODING_PCM_16BIT;
-      outer:
-      for (int candidate : new int[] {16000, 48000, 44100, 8000}) {
-        int min = AudioRecord.getMinBufferSize(candidate, chan, format);
-        if (min <= 0) continue;
-        for (int source :
-            new int[] {
-              MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC
-            }) {
-          try {
-            rec = new AudioRecord(source, candidate, chan, format, Math.max(6400, min * 2));
-            if (rec.getState() == AudioRecord.STATE_INITIALIZED) {
-              rec.startRecording();
-              if (rec.getRecordingState() == AudioRecord.RECORDSTATE_RECORDING) {
-                micRate = rate = candidate;
-                break outer;
-              }
-            }
-          } catch (Exception ignored) {
-          }
-          if (rec != null) {
-            rec.release();
-            rec = null;
-          }
-        }
-      }
-      if (rec == null) throw new IOException("无法使用麦克风");
+      rec = microphone();
+      int rate = micRate = rec.getSampleRate();
       byte[] chunk = new byte[rate / 10];
       int count = 0;
       while (holding && out.size() < rate * 2 * 45) {
@@ -1356,7 +1470,8 @@ public class Main extends Activity {
     }
     Link current = link;
     try {
-      String text = current.send("voice?rate=" + micRate, out.toByteArray()).getString("text");
+      String route = "voice?rate=" + micRate + (cloud() ? "&asr=sayhand" : "");
+      String text = current.send(route, out.toByteArray()).getString("text");
       main.post(
           () -> {
             if (current == link) finishVoice(text, null);
@@ -1460,7 +1575,8 @@ public class Main extends Activity {
       toast("请在系统设置中允许所需权限");
       return;
     }
-    if (request == VOICE) toast("已允许，请重新按住说话");
+    if (request == Tasks.PERMISSION) Tasks.settings(this);
+    else if (request == VOICE) toast("已允许，请重新按住说话");
     else if (request == Transfers.RECORD) files.record();
     else camera(request);
   }
@@ -1496,6 +1612,10 @@ public class Main extends Activity {
   @Override
   protected void onActivityResult(int request, int result, Intent intent) {
     super.onActivityResult(request, result, intent);
+    if (request == Transfers.SAVE) {
+      files.save(result == RESULT_OK && intent != null ? intent.getData() : null);
+      return;
+    }
     if (result != RESULT_OK) return;
     if (request >= Transfers.FILES && request <= Transfers.ATTACH && request != Transfers.LIVE) {
       files.result(request, intent);

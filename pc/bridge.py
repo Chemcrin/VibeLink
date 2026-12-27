@@ -18,6 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 import providers
+import sayhand
 import psutil
 import win32api
 import win32clipboard
@@ -32,12 +33,12 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from interaction import answers
 from monitor import Feed
-from PIL import Image, ImageOps
+from PIL import Image, ImageGrab, ImageOps
 from transfers import Inbox, frame_jpeg
 
 API, DOWNLOAD = 17662, 17661
 APK = HERE.parent / "VibeLink.apk"
-STATE = Path(os.environ["LOCALAPPDATA"]) / "VibeLink"
+STATE = Path(os.environ["LOCALAPPDATA"]) / "VibeLinkCommunity"
 STATE.mkdir(exist_ok=True, parents=True)
 
 
@@ -274,18 +275,67 @@ def normalize(image):
         raise ValueError("图片无法读取，请重拍")
 
 
+def screen_frame(monitor, quality="高清", point=None):
+    # Use physical pixels even when the two displays have different Windows scaling.
+    dpi = ctypes.windll.user32.SetThreadDpiAwarenessContext
+    dpi.argtypes = [ctypes.c_void_p]
+    dpi.restype = ctypes.c_void_p
+    previous = dpi(-4)
+    try:
+        displays = sorted(win32api.EnumDisplayMonitors(),
+                          key=lambda item: (not win32api.GetMonitorInfo(item[0])["Flags"], item[2]))
+        if type(monitor) is not int or not 1 <= monitor <= len(displays):
+            raise ValueError("屏幕已断开，请重新打开看屏")
+        left, top, right, bottom = rect = tuple(displays[monitor - 1][2])
+        image = ImageGrab.grab(bbox=rect, all_screens=monitor != 1, include_layered_windows=True)
+        width, height = image.size
+        x, y = win32api.GetCursorPos()
+        x, y = x - left, y - top
+        if point:
+            x, y = point
+            if not (0 <= x < width and 0 <= y < height):
+                x, y = x - left, y - top
+        cursor = [x / width, y / height] if 0 <= x < width and 0 <= y < height else None
+    finally:
+        if previous:
+            dpi(previous)
+    limit, jpeg_quality = {"流畅": (960, 56), "高清": (1600, 75), "原画": (0, 90)}[quality]
+    if limit:
+        image.thumbnail((limit, limit), Image.Resampling.BILINEAR)
+    for level in (jpeg_quality, 65, 45):
+        out = io.BytesIO()
+        image.save(out, "JPEG", quality=level)
+        if out.tell() < 3400000:
+            return out.getvalue(), len(displays), cursor
+    raise ValueError("画面过大，请切换至高清")
+
+
 class Bridge:
-    def __init__(self, folder=STATE):
+    def __init__(self, folder=STATE, relay_url=""):
         self.folder = folder
         self.config = folder / "pair.json"
         self.cfg = json.loads(self.config.read_text("utf8")) if self.config.exists() else {}
+        self.tunnel_url = relay_url
+        if self.cfg.get("remote_url", "") != self.tunnel_url:
+            # 外网隧道地址变了：旧手机记住的地址已失效，撤销配对，让面板重新出二维码
+            self.cfg["remote_url"] = self.tunnel_url
+            self.cfg.pop("digest", None)
+            if self.cfg or self.config.exists():
+                self.save()
         self.ctx, self.pin = context(folder)
         self.ip, self.network = address()
         self.pc = "VibeLink"
         self.last = 0
+        self.screen_off = folder / "screen.off"
+        self.screen_last = 0
+        self.screen_lock = aio.Lock()
+        self.offer = None
         self.epoch = secrets.token_hex(6)
         self.revision = 0
         self.speech = Speech()
+        self.hand = sayhand.SayHand()
+        self.apk_stamp = None
+        self.apk_hash = ""
         self.providers_path = folder / "providers.json"
         self.providers = providers.parse(providers.load(self.providers_path))
         self.agents = {k: Agent(k, self.root, self.change, p) for k, p in self.providers.items()}
@@ -334,11 +384,30 @@ class Bridge:
         self.key = secrets.token_urlsafe(22)
         self.expiry = time.monotonic() + 300
 
+    def tunnel(self):
+        return self.tunnel_url
+
     def qr(self, ip=None):
+        u = self.tunnel()
+        if u:
+            return "VL2|" + u + "|" + self.key
         return "|".join(("VL1", ip or self.ip, self.pin, self.key))
+
+    def alerts(self):
+        result = {}
+        for key, agent in self.agents.items():
+            if agent.questions:
+                q = next(iter(agent.questions.values()))[0]
+                result[key] = dict(id=q["id"], kind="confirm", text="等待你确认")
+            elif agent.signal:
+                result[key] = agent.signal
+        return result
 
     def info(self, rev=""):
         h, title = target()
+        if APK.is_file() and (stamp := APK.stat().st_mtime_ns) != self.apk_stamp:
+            self.apk_hash = hashlib.sha256(APK.read_bytes()).hexdigest()
+            self.apk_stamp = stamp
         v = self.epoch + str(self.revision)
         d = dict(
             pc=self.pc,
@@ -347,7 +416,10 @@ class Bridge:
             hwnd=str(h),
             direct=ai_window(h, title),
             browser=title.casefold() in BROWSERS,
-            version="1.2.0",
+            version="1.5.0",
+            alerts=self.alerts(),
+            apkSha256=self.apk_hash,
+            sayhand=self.hand.state() if sayhand.EXE.is_file() else None,
             elapsed={k: a.progress.snapshot()["elapsed"] for k, a in self.agents.items() if a.job},
             rev=v,
             asr=self.speech.status,
@@ -405,6 +477,57 @@ class Bridge:
                 return web.json_response(self.info(r.query.get("rev", "")))
             if self.resetting:
                 raise ValueError("电脑正在切换项目，请稍后再试")
+            if route == "update":
+                return web.json_response(dict(apk=base64.b64encode(APK.read_bytes()).decode("ascii")))
+            if route == "alerts":
+                return web.json_response(dict(sayhand=self.hand.state(), alerts=self.alerts()))
+            if route == "receive":
+                data = await r.json()
+                self.protect(r)
+                offer = self.offer
+                if not offer:
+                    raise ValueError("请先在电脑面板点「发到手机」选择文件")
+                path, size, stamp, key = offer
+                if "id" not in data:
+                    return web.json_response(dict(name=path.name, size=size, id=key))
+                offset = data.get("offset")
+                if data["id"] != key or type(offset) is not int or not 0 <= offset <= size:
+                    raise ValueError("文件已切换，请重新选择")
+                with path.open("rb") as f:
+                    if os.fstat(f.fileno()).st_mtime_ns != stamp:
+                        raise ValueError("文件发生变化，请在电脑重新选择")
+                    f.seek(offset)
+                    chunk = f.read(512 * 1024)
+                return web.json_response(dict(data=base64.b64encode(chunk).decode("ascii")))
+            if route == "screen":
+                request = await r.json()
+                if self.screen_off.exists():
+                    return web.json_response(dict(blocked=True))
+                if self.screen_lock.locked():
+                    raise ValueError("正在获取画面，请稍候")
+                async with self.screen_lock:
+                    self.protect(r)
+                    hand = self.hand.state()
+                    monitor = request.get("monitor", 1)
+                    if request.get("follow") and hand["running"]:
+                        monitor = hand["display"]
+                    quality = request.get("quality", "高清")
+                    if quality not in ("流畅", "高清", "原画"):
+                        raise ValueError("画质无效")
+                    point = None
+                    if monitor == hand["display"] and time.monotonic() - self.hand.point_time < 3:
+                        point = self.hand.point
+                    raw, count, cursor = await aio.to_thread(screen_frame, monitor, quality, point)
+                    self.protect(r)
+                    if self.screen_off.exists():
+                        return web.json_response(dict(blocked=True))
+                    self.screen_last = time.monotonic()
+                    rev = hashlib.sha256(raw).hexdigest()
+                    result = dict(count=count, rev=rev, cursor=cursor, monitor=monitor,
+                                  sayhand=hand, alerts=self.alerts(), target=bool(point))
+                    if request.get("last") != rev:
+                        result["jpeg"] = base64.b64encode(raw).decode("ascii")
+                    return web.json_response(result, headers={"Cache-Control": "no-store"})
             if route == "upload":
                 result = await self.inbox.receive(r, self.protect)
                 self.last_note = "收到文件 · " + result["name"]
@@ -422,10 +545,15 @@ class Bridge:
                     raise ValueError("不支持的录音采样率")
                 if not rate * 2 // 5 <= len(pcm) <= rate * 2 * 46 or len(pcm) % 2:
                     raise ValueError("请按住说话 0.2 到 45 秒")
-                async with self.speech.lock:
-                    t = await aio.to_thread(self.speech.decode, pcm, rate)
                 self.protect(r)
-                self.last_note = "已在电脑转写语音"
+                cloud = r.query.get("asr") == "sayhand"
+                if cloud:
+                    t = await sayhand.transcribe(pcm, rate)
+                else:
+                    async with self.speech.lock:
+                        t = await aio.to_thread(self.speech.decode, pcm, rate)
+                self.protect(r)
+                self.last_note = "SayHand 云端转写完成" if cloud else "已在电脑转写语音"
                 return web.json_response(dict(text=t))
             if route != "action":
                 raise web.HTTPNotFound()
@@ -455,6 +583,26 @@ class Bridge:
         text = str(d.get("text", "")).strip()
         if len(text) > 12000:
             raise ValueError("文字不能超过 12000 字")
+        if kind == "@sayhand":
+            if mode == "resume":
+                if not self.hand.state()["paused"]:
+                    raise ValueError("任务已恢复或结束")
+                await self.hand.send("继续")
+                self.hand.paused = False
+                self.last_note = "已请求继续"
+            elif mode == "stop":
+                await self.hand.close()
+                self.last_note = "已停止 SayHand"
+            elif mode == "send" and d.get("execute") is True and not d.get("image") and not d.get("files"):
+                if d.get("handsfree"):
+                    self.hand.state()
+                    if self.hand.confirming:
+                        raise ValueError("请核对电脑画面后手动确认")
+                await self.hand.send(text)
+                self.last_note = "指令已送至 SayHand"
+            else:
+                raise ValueError("请在 SayHand 标签确认发送文字指令")
+            return dict(note=self.last_note)
         if mode == "send":
             img = normalize(d.get("image"))
             refs = d.get("files", [])
@@ -536,6 +684,8 @@ class Bridge:
                     self.last = 0
                     self.rotate()
                 self.save()
+                await self.hand.close()
+                self.offer = None
                 self.feed.select(None)
                 self.inbox.clear()
                 await aio.gather(*(a.reset() for a in self.agents.values()))
@@ -560,6 +710,7 @@ class Bridge:
         self.following = aio.create_task(self.feed.loop())
 
     async def close(self):
+        await self.hand.close()
         if hasattr(self, "following"):
             self.following.cancel()
         for r in self.runners:
