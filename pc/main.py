@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import io
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -13,6 +14,7 @@ from tkinter import filedialog, messagebox
 sys.path.insert(0, str(Path(__file__).resolve().parent / "lib"))
 
 import control
+import setup_sayhand as setup
 import qrcode
 from agents import discover
 from bridge import APK, DOWNLOAD, STATE, Bridge
@@ -30,12 +32,12 @@ FONT = "Microsoft YaHei UI"
 class Panel:
     def __init__(self, win, b, loop):
         self.win, self.b, self.loop = win, b, loop
-        win.title("声桥  ·  VibeLink 1.2")
+        win.title("声桥  ·  VibeLink 1.3")
         win.configure(bg=BODY)
         win.resizable(False, False)
         self.scale = win.winfo_fpixels("1i") / 96
-        if win.winfo_screenheight() / self.scale < 820:
-            self.scale = win.winfo_screenheight() / 830
+        if win.winfo_screenheight() / self.scale < 880:
+            self.scale = win.winfo_screenheight() / 890
         win.tk.call("tk", "scaling", self.scale * 96 / 72)
         self.code = None
         self.win.protocol("WM_DELETE_WINDOW", self.close)
@@ -115,6 +117,15 @@ class Panel:
         self.label(media, "在手机点「文件」可投屏、取帧或传原件", 9, GREY).pack(
             side="left", padx=self.u(3)
         )
+        hand = tk.Frame(body, bg=WHITE)
+        hand.pack(fill="x", pady=(self.u(10), 0))
+        self.hand_note = self.label(hand, "", 10, INK, True)
+        self.hand_note.pack(side="left", padx=self.u(14))
+        self.hand_button = self.btn(hand, "部署 SayHand", self.hand_click)
+        self.hand_button.pack(side="right", padx=self.u(10), pady=self.u(8))
+        self.hand_config = self.btn(hand, "配置", self.configure_hand)
+        self.hand_job = None
+        self.hand_progress = ""
         self.video_window = None
         found = discover()
         info = "    ·    ".join(
@@ -199,7 +210,73 @@ class Panel:
         self.preview_button.config(
             text="●  画面在线" if live else "实时画面", bg=ACCENT if live else "#DFE9DC"
         )
+        self.hand_tick()
         self.win.after(650, self.tick)
+
+    def hand_tick(self):
+        if self.hand_job:
+            if not self.hand_job.done():
+                self.hand_button.config(state="disabled")
+                self.hand_note.config(text=self.hand_progress)
+                return
+            job, self.hand_job = self.hand_job, None
+            try:
+                if job.result():
+                    messagebox.showinfo("SayHand 已部署", "点「配置」登录模型账号，选择按键说话。"
+                                        "完成后请从任务栏托盘退出 SayHand，再点「允许控制」。")
+            except Exception as e:
+                messagebox.showerror("SayHand", str(e)[:280] + "\n请检查配置或网络后重试。")
+        installed = setup.installed()
+        allowed = self.b.cfg.get("sayhand_enabled", False)
+        running = self.b.hand.proc is not None
+        if installed:
+            self.hand_config.pack(side="right")
+            self.hand_config.config(state="disabled" if allowed else "normal")
+        else:
+            self.hand_config.pack_forget()
+        self.hand_note.config(text="SayHand  ·  正在控制电脑" if running else
+                              "SayHand  ·  已允许配对手机控制" if allowed and installed else
+                              "SayHand  ·  已部署，请配置账号并退出托盘" if installed else
+                              "尚未安装 SayHand，部署后可用手机语音操作电脑")
+        self.hand_button.config(text="关闭控制" if allowed else "允许控制" if installed else "部署 SayHand",
+                                state="normal", bg=ACCENT if running or not installed else "#DFE9DC")
+
+    def hand_click(self):
+        if self.hand_job:
+            return
+        allowed = self.b.cfg.get("sayhand_enabled", False)
+        if not allowed and not setup.installed():
+            if not messagebox.askokcancel("部署 SayHand 0.2.0",
+                    "从 Lenfaa/sayhand 官方 GitHub 下载约 10 MB，校验后安装到声桥目录下的 "
+                    "extensions\\SayHand。\n\nMIT 许可 · 不会自动运行或开启控制。"):
+                return
+            self.hand_progress = "准备下载…"
+            def progress(text):
+                self.hand_progress = text
+            task = asyncio.to_thread(setup.install, progress=progress)
+        else:
+            if not allowed and not messagebox.askokcancel("允许已配对手机操作电脑？",
+                    "语音由声桥在本机转写。SayHand 会把屏幕截图和指令发给所选模型服务商，"
+                    "可能产生费用，并可实际点击、输入。\n\n授权保留至关闭控制或重新配对。"
+                    "可在手机点「停止执行」或电脑点「关闭控制」。"):
+                return
+            self.hand_progress = "正在关闭控制…" if allowed else "正在检查配置…"
+            task = self.b.allow_hand(not allowed)
+        self.hand_job = asyncio.run_coroutine_threadsafe(task, self.loop)
+        self.hand_button.config(state="disabled")
+
+    def configure_hand(self):
+        if self.hand_job or self.b.cfg.get("sayhand_enabled"):
+            return
+        if not messagebox.askokcancel("配置 SayHand",
+                "将打开 SayHand 官方引导。请设置账号、选择按键说话并保留操作确认。"
+                "独立程序也能控制电脑，请在配置后从托盘退出。"):
+            return
+        try:
+            setup.verify()
+            subprocess.Popen([str(setup.HOME / "sayhand.exe"), "guide"], cwd=setup.HOME)
+        except (OSError, ValueError) as e:
+            messagebox.showerror("无法打开 SayHand", str(e))
 
     def video(self):
         if self.video_window and self.video_window.winfo_exists():
@@ -300,7 +377,7 @@ class Panel:
             asyncio.run_coroutine_threadsafe(self.b.clear(path), self.loop)
 
     def confirm(self):
-        if not any(a.log for a in self.b.agents.values()):
+        if not self.b.hand.proc and not any(a.log for a in self.b.agents.values()):
             return True
         return messagebox.askokcancel("声桥", "将停止当前任务并清空手机对话，是否继续？")
 
@@ -318,7 +395,7 @@ class Panel:
         )
 
     def close(self):
-        if any(a.job for a in self.b.agents.values()) and not self.confirm():
+        if (self.b.hand.proc or any(a.job for a in self.b.agents.values())) and not self.confirm():
             return
         self.win.destroy()
 
@@ -352,7 +429,7 @@ def main():
     finally:
         if b:
             try:
-                asyncio.run_coroutine_threadsafe(b.close(), loop).result(10)
+                asyncio.run_coroutine_threadsafe(b.close(), loop).result(22)
             except Exception:
                 pass
         loop.call_soon_threadsafe(loop.stop)

@@ -55,3 +55,6 @@ local.properties
 .ruff_cache/
 .DS_Store
 Thumbs.db
+
+# Local SayHand binaries, configuration, prompts and logs
+/extensions/

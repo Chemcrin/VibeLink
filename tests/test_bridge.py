@@ -90,6 +90,28 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.update_providers([])
         self.assertNotIn("extra", (await self.post("state"))["agents"])
 
+    async def test_sayhand_is_local_opt_in_and_revoked_on_repair(self):
+        await self.pair()
+        payload = dict(nonce="hand-test-123456", to="@sayhand", op="send",
+                       execute=True, start=True, text="打开记事本", session="")
+        await self.post("action", payload, 400)
+        await self.post("action", dict(payload, op="install"), 400)
+        await self.post("relay", status=404)
+        with patch.object(bridge.sayhand, "check_settings"), patch.object(
+            self.b.hand, "action", return_value="ok"
+        ) as send:
+            await self.b.allow_hand(True)
+            await self.post("action", payload)
+            await self.post("action", payload)
+            send.assert_awaited_once()
+            self.b.hand.note("private")
+            await self.b.clear()
+            self.assertNotIn("sayhand_enabled", self.b.cfg)
+            self.assertFalse(self.b.hand.log)
+            await self.post("action", payload, 401)
+            await self.pair()
+            await self.post("action", payload, 400)
+
     def test_focus_guard(self):
         with (
             patch.object(bridge, "target", return_value=(1, "fixture")),

@@ -66,14 +66,18 @@ with tempfile.TemporaryDirectory(dir=out) as tmp:
             "-storepass:file",
             pwd,
         )
-    run(bt / ("aapt2" + suffix), "compile", "--dir", src / "res", "-o", "res.zip")
+    # Windows aapt2 may misread non-ASCII command-line paths. Use relative resource paths.
+    shutil.copytree(src / "res", temp / "res")
+    shutil.copyfile(src / "AndroidManifest.xml", temp / "AndroidManifest.xml")
+    shutil.copyfile(platform, temp / "platform.jar")
+    run(bt / ("aapt2" + suffix), "compile", "--dir", "res", "-o", "res.zip")
     run(
         bt / ("aapt2" + suffix),
         "link",
         "-I",
-        platform,
+        "platform.jar",
         "--manifest",
-        src / "AndroidManifest.xml",
+        "AndroidManifest.xml",
         "-o",
         "app.apk",
         "res.zip",

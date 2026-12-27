@@ -66,7 +66,7 @@ class RPC:
             limit=12 * 1024 * 1024,
         )
         self.reader = aio.create_task(self.read())
-        info = dict(name="vibelink", title="VibeLink", version="1.2.0")
+        info = dict(name="vibelink", title="VibeLink", version="1.3.0")
         if self.kind == "gpt":
             await self.call("initialize", dict(clientInfo=info, capabilities={"experimentalApi": True}))
             self.write(dict(method="initialized", params={}))

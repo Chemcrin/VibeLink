@@ -18,6 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lib"))
 import providers
+import sayhand
 import psutil
 import win32api
 import win32clipboard
@@ -286,6 +287,7 @@ class Bridge:
         self.epoch = secrets.token_hex(6)
         self.revision = 0
         self.speech = Speech()
+        self.hand = sayhand.SayHand(self.change)
         self.providers_path = folder / "providers.json"
         self.providers = providers.parse(providers.load(self.providers_path))
         self.agents = {k: Agent(k, self.root, self.change, p) for k, p in self.providers.items()}
@@ -347,7 +349,8 @@ class Bridge:
             hwnd=str(h),
             direct=ai_window(h, title),
             browser=title.casefold() in BROWSERS,
-            version="1.2.0",
+            version="1.3.0",
+            sayhand=self.hand.state(self.cfg.get("sayhand_enabled", False)),
             elapsed={k: a.progress.snapshot()["elapsed"] for k, a in self.agents.items() if a.job},
             rev=v,
             asr=self.speech.status,
@@ -432,6 +435,8 @@ class Bridge:
             data = await r.json()
             async with self.action_lock:
                 self.protect(r)
+                if self.resetting:
+                    raise ValueError("电脑正在关闭或切换项目")
                 nonce = str(data.get("nonce", ""))
                 if not 12 <= len(nonce) <= 80:
                     raise ValueError("请求编号无效")
@@ -449,12 +454,29 @@ class Bridge:
         except Exception:
             return web.json_response(dict(error="电脑端处理失败，请检查连接和文件夹"), status=500)
 
+    async def allow_hand(self, enabled):
+        async with self.action_lock:
+            if enabled:
+                if not self.cfg.get("digest"):
+                    raise ValueError("请先配对手机")
+                await aio.to_thread(sayhand.check_settings, self.hand.home)
+            else:
+                await self.hand.close(clear=True)
+            self.cfg["sayhand_enabled"] = enabled
+            self.save()
+            self.change()
+
     async def action(self, d):
         kind = d.get("to")
         mode = d.get("op")
         text = str(d.get("text", "")).strip()
         if len(text) > 12000:
             raise ValueError("文字不能超过 12000 字")
+        if kind == "@sayhand":
+            if mode != "stop" and not self.cfg.get("sayhand_enabled"):
+                raise ValueError("请先在电脑端部署 SayHand 并允许控制")
+            self.last_note = await self.hand.action(d)
+            return dict(note=self.last_note, session=self.hand.session)
         if mode == "send":
             img = normalize(d.get("image"))
             refs = d.get("files", [])
@@ -533,8 +555,10 @@ class Bridge:
                 else:
                     self.cfg.pop("device", None)
                     self.cfg.pop("digest", None)
+                    self.cfg.pop("sayhand_enabled", None)
                     self.last = 0
                     self.rotate()
+                await self.hand.close(clear=True)
                 self.save()
                 self.feed.select(None)
                 self.inbox.clear()
@@ -560,8 +584,12 @@ class Bridge:
         self.following = aio.create_task(self.feed.loop())
 
     async def close(self):
+        self.resetting = True
+        await self.hand.close(clear=True)
         if hasattr(self, "following"):
             self.following.cancel()
         for r in self.runners:
             await r.cleanup()
+        async with self.action_lock:
+            await self.hand.close(clear=True)
         await aio.gather(*(a.reset() for a in self.agents.values()))

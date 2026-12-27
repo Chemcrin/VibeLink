@@ -43,6 +43,8 @@ public class Main extends Activity {
   String rev = "", lastAsked = "", pcNotice = "", fault = "正在连接", desktopNote = "";
   boolean visible, online, posting, polling, quick, asking, working;
   boolean binding;
+  String handSession = "";
+  LinearLayout extras;
   Transfers files;
   String browserKey = "", holdDirect = "", holdDraft = "";
   TextView metrics;
@@ -372,7 +374,8 @@ public class Main extends Activity {
         (v, on) -> {
           if (binding) return;
           String key = info.optString("direct");
-          if (selected != 0) prefs.edit().putBoolean("aiQuick", on).apply();
+          if (hand()) prefs.edit().putBoolean("handQuick", on).apply();
+          else if (selected != 0) prefs.edit().putBoolean("aiQuick", on).apply();
           else if (key.isEmpty()) quick = on;
           else if (info.optBoolean("browser")) {
             browserKey = "";
@@ -423,7 +426,10 @@ public class Main extends Activity {
     mid.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
     ask = button("", INK, WARM, 14);
     ask.setMaxLines(2);
-    ask.setOnClickListener(v -> question());
+    ask.setOnClickListener(v -> {
+      if (hand()) handPrompt();
+      else question();
+    });
     body.addView(ask, lp(-1, d(54)));
     LinearLayout bottom = line(1);
     composer = bottom;
@@ -498,13 +504,15 @@ public class Main extends Activity {
                   })
               .show();
         });
-    controls.addView(lens, lp(d(54), d(60)));
-    gap(controls, 7);
+    extras = line(0);
+    controls.addView(extras, lp(-2, -2));
+    extras.addView(lens, lp(d(54), d(60)));
+    gap(extras, 7);
     TextView media = button("文件", INK, SOFT, 14);
     pad(media, 4, 4);
     media.setOnClickListener(v -> files.menu());
-    controls.addView(media, lp(d(54), d(60)));
-    gap(controls, 7);
+    extras.addView(media, lp(d(54), d(60)));
+    gap(extras, 7);
     voice = line(0);
     voice.setGravity(17);
     voice.setBackground(bg(LIME, 23));
@@ -535,7 +543,12 @@ public class Main extends Activity {
     render(true);
   }
 
+  boolean hand() {
+    return "@sayhand".equals(TO[selected]);
+  }
+
   boolean automatic() {
+    if (hand()) return prefs.getBoolean("handQuick", true);
     if (selected != 0) return prefs.getBoolean("aiQuick", true);
     String key = info.optString("direct");
     if (key.isEmpty()) return quick;
@@ -602,7 +615,8 @@ public class Main extends Activity {
     LinearLayout row = line(0);
     phrases.removeAllViews();
     phrases.addView(row, new FrameLayout.LayoutParams(-2, -1));
-    ArrayList<String> all = new ArrayList<>(Arrays.asList(COMMON));
+    String[] desktop = {"暂停播放", "继续播放", "调低音量", "切换到下一个窗口", "打开记事本", "现在屏幕上有什么？"};
+    ArrayList<String> all = new ArrayList<>(Arrays.asList(hand() ? desktop : COMMON));
     String custom = prefs.getString("phrases", "");
     if (!custom.isEmpty()) all.addAll(1, Arrays.asList(custom.split("\n")));
     for (String raw : all) {
@@ -690,6 +704,8 @@ public class Main extends Activity {
             if (!holding && !working && !posting && !asking && selected != tab) {
               drafts[selected] = input.getText().toString();
               selected = tab;
+              shortcuts();
+              phrases.scrollTo(0, 0);
               input.setText(drafts[selected]);
               input.setSelection(input.length());
               scroll.scrollTo(0, 0);
@@ -708,6 +724,15 @@ public class Main extends Activity {
     if (posting || working || asking) {
       rev = "";
       return;
+    }
+    if (info.has("sayhand")) {
+      JSONArray services = new JSONArray();
+      for (int i = 0; i <= list.length(); i++) {
+        if (i == Math.min(2, list.length()))
+          services.put(object("id", "@sayhand", "label", "SayHand", "images", false));
+        if (i < list.length()) services.put(list.optJSONObject(i));
+      }
+      list = services;
     }
     String[] ids = new String[list.length() + 1], names = new String[ids.length];
     boolean[] vision = new boolean[ids.length];
@@ -741,6 +766,7 @@ public class Main extends Activity {
     drafts = text;
     images = pics;
     rebuildTabs();
+    shortcuts();
     input.setText(drafts[selected]);
     input.setSelection(input.length());
     showImage();
@@ -777,7 +803,7 @@ public class Main extends Activity {
   }
 
   JSONObject state(int tab) {
-    JSONObject a = agents.optJSONObject(TO[tab]);
+    JSONObject a = "@sayhand".equals(TO[tab]) ? info.optJSONObject("sayhand") : agents.optJSONObject(TO[tab]);
     return a == null ? new JSONObject() : a;
   }
 
@@ -787,7 +813,8 @@ public class Main extends Activity {
     status.setTextColor(online ? LIME : WARM);
     for (int i = 0; i < TO.length; i++) {
       boolean sel = i == selected;
-      tabs[i].setText(LABEL[i] + (!sel && state(i).optJSONObject("question") != null ? "  ●" : ""));
+      boolean pending = state(i).optJSONObject("question") != null || !state(i).optString("confirmation").isEmpty();
+      tabs[i].setText(LABEL[i] + (!sel && pending ? "  ●" : ""));
       tabs[i].setBackground(bg(sel ? WHITE : 0, 15));
       tabs[i].setTextColor(sel ? INK : GREY);
     }
@@ -803,7 +830,10 @@ public class Main extends Activity {
     fast.setChecked(automatic());
     binding = false;
     taskControl.setVisibility(pc ? 8 : 0);
-    taskControl.setText(a.optBoolean("busy") ? "停止任务" : "新对话");
+    extras.setVisibility(hand() ? View.GONE : View.VISIBLE);
+    taskControl.setText(hand() ? "停止执行" : a.optBoolean("busy") ? "停止任务" : "新对话");
+    taskControl.setEnabled(!hand() || (online && !a.optString("session").isEmpty()));
+    if (hand() && !handSession.equals(a.optString("session"))) handSession = "";
     boolean follow = pc && a.has("name");
     note.setText(
         !online
@@ -829,7 +859,11 @@ public class Main extends Activity {
               + (permission ? "需要授权  ·  点击查看操作  ›" : "回复  ›  " + first));
       ask.setEllipsize(TextUtils.TruncateAt.END);
     }
-    ask.setVisibility(q == null ? 8 : 0);
+    boolean decide = hand() && !a.optString("confirmation").isEmpty();
+    boolean resume = hand() && a.optBoolean("paused");
+    if (decide) ask.setText("需要确认  ·  查看操作并决定  ›");
+    else if (resume) ask.setText("人工接管中  ·  点此继续");
+    ask.setVisibility(q != null || decide || resume ? 0 : 8);
     input.setHint(
         follow
             ? (direct && automatic() ? "回车发送到 " : "仅粘贴到 ") + dest
@@ -863,6 +897,11 @@ public class Main extends Activity {
           direct && automatic()
               ? "先点电脑上的 AI 聊天框\n松手即粘贴并按回车"
               : pcNotice.isEmpty() ? "先点电脑上的目标输入框\n当前只粘贴，不按回车" : pcNotice);
+    } else if (hand()) {
+      place.setText("SayHand · 语音控制电脑");
+      sub.setText(!a.optBoolean("allowed") ? st + "\n配对手机与电脑需在同一局域网"
+          : (automatic() ? "按住说话，首次发送前确认" : "按住说话，核对后点箭头")
+              + "\n试试说「帮我把音量调低一点」");
     } else {
       place.setText("交给 " + LABEL[selected]);
       sub.setText(
@@ -911,6 +950,13 @@ public class Main extends Activity {
                   polling = false;
                   if (link != current || isDestroyed()) return;
                   if (!info.optString("hwnd").equals(res.optString("hwnd"))) pcNotice = "";
+                  JSONObject nextHand = res.optJSONObject("sayhand");
+                  JSONObject lastHand = info.optJSONObject("sayhand");
+                  if (nextHand != null && !nextHand.optString("confirmation").isEmpty()
+                      && (lastHand == null || !nextHand.optString("confirmation").equals(lastHand.optString("confirmation")))) {
+                    buzz(230);
+                    toast("SayHand 等待你确认操作");
+                  }
                   info = res;
                   online = true;
                   rev = res.optString("rev", "");
@@ -971,7 +1017,61 @@ public class Main extends Activity {
     if (visible) main.post(ticker);
   }
 
+  void handPrompt() {
+    if (posting || working || !online) return;
+    JSONObject a = state(selected);
+    String ticket = a.optString("confirmation"), session = a.optString("session");
+    if (ticket.isEmpty()) {
+      if (a.optBoolean("paused")) action(object("op", "resume", "session", session), false);
+      return;
+    }
+    new AlertDialog.Builder(this)
+        .setTitle("允许 SayHand 执行这一步？")
+        .setMessage(a.optString("prompt") + "\n\n请先核对操作说明和电脑画面。未看清时请拒绝。")
+        .setPositiveButton("确认执行", (v, i) -> handAnswer(session, ticket, true))
+        .setNegativeButton("拒绝", (v, i) -> handAnswer(session, ticket, false))
+        .setNeutralButton("返回", null)
+        .show();
+  }
+
+  void handAnswer(String session, String ticket, boolean yes) {
+    if (hand() && ticket.equals(state(selected).optString("confirmation")))
+      action(object("op", "answer", "session", session, "confirmation", ticket, "yes", yes), false);
+  }
+
+  void sendHand(String text) {
+    JSONObject a = state(selected);
+    if (!a.optBoolean("allowed")) {
+      toast(a.optString("status", "请在电脑端允许控制"));
+      return;
+    }
+    if (!a.optString("confirmation").isEmpty()) {
+      toast("请先点上方提示，确认或拒绝操作");
+      return;
+    }
+    if (text.isEmpty() || text.length() > 2000) {
+      toast("请说话或输入 1 至 2000 字的指令");
+      return;
+    }
+    String session = a.optString("session");
+    JSONObject command = object("op", "send", "execute", true, "text", text, "session", session,
+                                "start", session.isEmpty());
+    if (!session.isEmpty() && session.equals(handSession)) action(command, true);
+    else confirm("让 SayHand 操作电脑？",
+        "本机转写后，指令和电脑截图会发给所选模型服务商，可能产生费用。SayHand 可点击和输入。"
+        + "本次会话后续指令按开关发送，点「停止执行」可中止。\n\n" + text,
+        "执行", () -> {
+          if (visible && hand() && input.getText().toString().trim().equals(text)
+              && session.equals(state(selected).optString("session"))) action(command, true);
+        });
+  }
+
   void manage() {
+    if (hand()) {
+      handSession = "";
+      action(object("op", "stop"), false);
+      return;
+    }
     boolean stop = state(selected).optBoolean("busy");
     confirm(
         stop ? "停止任务？" : "新建对话？",
@@ -1125,6 +1225,10 @@ public class Main extends Activity {
       return;
     }
     String text = input.getText().toString().trim();
+    if (hand()) {
+      sendHand(text);
+      return;
+    }
     byte[] pic = images[selected];
     if (pic == null && text.isEmpty() && files.empty()) {
       toast("先说话、打字或拍照");
@@ -1207,6 +1311,7 @@ public class Main extends Activity {
                   if (link != current || isDestroyed()) return;
                   posting = false;
                   holdLabel.setText("按住说话");
+                  if (sent && hand()) handSession = result.optString("session");
                   if (sent) {
                     if (!keepText && input.getText().toString().equals(original)) {
                       input.setText("");
@@ -1240,6 +1345,10 @@ public class Main extends Activity {
         if (working || posting || holding) return true;
         if (!online) {
           toast("请先连接电脑");
+          return true;
+        }
+        if (hand() && !state(selected).optBoolean("allowed")) {
+          toast(state(selected).optString("status"));
           return true;
         }
         if (Build.VERSION.SDK_INT >= 23
